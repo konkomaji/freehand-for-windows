@@ -1,0 +1,2892 @@
+//! Full-screen Windows VT interactive harness (`crossterm`) matching upstream `ui.py` & `tui.py`:
+//! alternate screen + 5,000-line exit scrollback dump, atomic paste/image tokens, `/` & `@` popups,
+//! `!`/`!!` live shell runs, `Ctrl+F` search, `Ctrl+R` project history, `Ctrl+G` `$EDITOR`/`notepad.exe`,
+//! `Ctrl+O` expand/fold, `Esc` interrupt / `Esc Esc` rewind, `/vim`, `/mouse`, and arrow-key modals.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
+use crossterm::terminal::{self, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::{cursor, execute, queue};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use freehand_core::agent::{Agent, AgentConfig, AgentEvent, QueuedInbox, SessionMeta};
+use freehand_core::auth::Store;
+use freehand_core::providers::{self, StreamSignal};
+use freehand_core::win;
+use freehand_mcp::mcp;
+use freehand_session::snapshots::{SnapshotError, Snapshots};
+use freehand_session::{catalog, export, hooks, session, usercommands};
+use freehand_winpty::{attachments, clipboard, inputs};
+
+use crate::brand;
+use crate::meter::{self, SlamStage};
+use crate::render::{self, CommandEntry, LogBlock};
+use crate::style::{self, Palette};
+
+const MAX_EXIT_SCROLLBACK_LINES: usize = 5000;
+
+const BUILTIN_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "show commands and keyboard shortcuts"),
+    ("/diff", "show file changes since last message (/diff all: whole session)"),
+    ("/undo", "restore files changed in the last turn"),
+    ("/rewind", "rewind conversation & files to an earlier turn"),
+    ("/copy", "copy reply (/copy N or /copy code) to clipboard"),
+    ("/fork", "fork this conversation into a new session"),
+    ("/context", "open transcript.json in $EDITOR or notepad"),
+    ("/thinking", "set reasoning display: titles | full | off"),
+    ("/theme", "set terminal theme: auto | dark | light"),
+    ("/vim", "toggle Vi navigation & editing keys in composer"),
+    ("/mouse", "toggle mouse wheel scroll & drag-copy selection"),
+    ("/export", "export session to .html or .md"),
+    ("/new", "start a fresh session"),
+    ("/resume", "resume an earlier session"),
+    ("/rename", "set session title"),
+    ("/status", "show model, credentials, context, and token usage"),
+    ("/model", "switch model"),
+    ("/effort", "set reasoning effort"),
+    ("/usage", "show session tokens and cost"),
+    ("/login", "configure API key or ChatGPT login"),
+    ("/logout", "remove saved credentials"),
+    ("/mcp", "list MCP servers and inspect tools"),
+    ("/skills", "list available skills"),
+    ("/quit", "exit Freehand"),
+];
+
+struct ScreenGuard {
+    mouse: bool,
+    final_scrollback: Vec<String>,
+}
+
+impl ScreenGuard {
+    fn enter(mouse: bool) -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut out = io::stdout();
+        execute!(out, EnterAlternateScreen, EnableBracketedPaste, cursor::Hide)?;
+        if mouse {
+            let _ = execute!(out, EnableMouseCapture);
+        }
+        Ok(Self {
+            mouse,
+            final_scrollback: Vec::new(),
+        })
+    }
+
+    fn set_mouse(&mut self, on: bool) {
+        if self.mouse == on {
+            return;
+        }
+        self.mouse = on;
+        let mut out = io::stdout();
+        if on {
+            let _ = execute!(out, EnableMouseCapture);
+        } else {
+            let _ = execute!(out, DisableMouseCapture);
+        }
+    }
+}
+
+impl Drop for ScreenGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture);
+        let _ = execute!(out, LeaveAlternateScreen, cursor::Show);
+        let _ = terminal::disable_raw_mode();
+        // Dump up to 5,000 conversation lines into native terminal scrollback on exit
+        let start = self.final_scrollback.len().saturating_sub(MAX_EXIT_SCROLLBACK_LINES);
+        for line in &self.final_scrollback[start..] {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = out.flush();
+    }
+}
+
+#[derive(Clone)]
+struct SharedAgentState {
+    dir: PathBuf,
+    cfg: AgentConfig,
+    meta: SessionMeta,
+    session_id: String,
+    fresh: bool,
+}
+
+enum WorkerCmd {
+    RunTurn {
+        text: String,
+        images: Vec<(String, Vec<u8>)>,
+        pre_turn_context: bool,
+    },
+    SwitchModel {
+        model: String,
+        api_base: String,
+        provider: String,
+        api_key_env: Option<String>,
+        auth: String,
+        effort: String,
+        context_window: Option<u64>,
+    },
+    SetEffort(String),
+    Undo {
+        force: bool,
+    },
+    RewindTo {
+        turn_index: usize,
+        force: bool,
+    },
+    ShareShellNote(String),
+    SetTrust(bool),
+    ForkSession,
+    NewSession,
+    OpenSession(PathBuf),
+    SaveTitle(String),
+    SyncEdits,
+}
+
+type UndoInfo = (String, Vec<(String, String)>);
+
+enum WorkerEv {
+    Agent(AgentEvent),
+    TurnDone {
+        reply: Result<String, String>,
+        state: SharedAgentState,
+    },
+    StateSync(SharedAgentState),
+    UndoResult {
+        res: Result<Option<UndoInfo>, SnapshotError>,
+    },
+    RewindResult {
+        turn_index: usize,
+        res: Result<(usize, Vec<(String, String)>), SnapshotError>,
+        state: SharedAgentState,
+    },
+    Forked {
+        res: Result<(PathBuf, SharedAgentState), String>,
+    },
+    Note {
+        text: String,
+        warn: bool,
+    },
+}
+
+fn snap_state(ag: &Agent, _cwd: &Path) -> SharedAgentState {
+    let sid = ag
+        .dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ag.meta.session_id.clone());
+    SharedAgentState {
+        dir: ag.dir.clone(),
+        cfg: ag.cfg.clone(),
+        meta: ag.meta.clone(),
+        session_id: sid,
+        fresh: ag.items.is_empty(),
+    }
+}
+
+fn spawn_agent_worker(
+    mut ag: Agent,
+    cwd: PathBuf,
+    cancel: Arc<AtomicBool>,
+    inbox: QueuedInbox,
+    steer_tx: Arc<Mutex<Vec<String>>>,
+) -> (mpsc::UnboundedSender<WorkerCmd>, mpsc::UnboundedReceiver<WorkerEv>) {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<WorkerEv>();
+
+    ag.cancel = cancel;
+    ag.inbox = inbox;
+    ag.steer_tx = steer_tx;
+    ag.steerable = true;
+
+    let mut snaps = Snapshots::new(&ag.dir, &cwd);
+    let mut rx = ag.observer.subscribe();
+    let fwd_tx = ev_tx.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            let _ = fwd_tx.send(WorkerEv::Agent(ev));
+        }
+    });
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                WorkerCmd::RunTurn {
+                    text,
+                    images,
+                    pre_turn_context,
+                } => {
+                    let trusted = ag.cfg.project_instructions == Some(true);
+                    let full_text = if pre_turn_context && ag.items.is_empty() {
+                        format!("{}{}", session::context_block(&cwd, trusted), text)
+                    } else {
+                        text.clone()
+                    };
+                    let start_commit = snaps
+                        .checkpoint(text.lines().next().unwrap_or("turn"))
+                        .ok()
+                        .flatten();
+                    let img_refs: Vec<(&str, &[u8])> = images
+                        .iter()
+                        .map(|(n, b)| (n.as_str(), b.as_slice()))
+                        .collect();
+                    let reply = ag.run_turn(&full_text, &img_refs).await;
+                    if let Some(c) = start_commit {
+                        let _ = snaps.finish(&c);
+                    }
+                    if let Ok(ref rep) = reply {
+                        if ag.meta.turn <= 1 {
+                            let d = ag.dir.clone();
+                            let c = ag.cfg.clone();
+                            let ut = text.clone();
+                            let at = rep.clone();
+                            tokio::spawn(async move {
+                                let _ = session::auto_title(&d, &c, &ut, &at).await;
+                            });
+                        }
+                    }
+                    let _ = ev_tx.send(WorkerEv::TurnDone {
+                        reply,
+                        state: snap_state(&ag, &cwd),
+                    });
+                }
+                WorkerCmd::SwitchModel {
+                    model,
+                    api_base,
+                    provider,
+                    api_key_env,
+                    auth,
+                    effort,
+                    context_window,
+                } => {
+                    let _ = ag.switch_api(
+                        &model,
+                        &provider,
+                        &api_base,
+                        api_key_env,
+                        &auth,
+                        ag.cfg.accounts.clone(),
+                    );
+                    ag.cfg.reasoning_effort = effort;
+                    ag.cfg.context_window = context_window;
+                    if let Ok(js) = serde_json::to_value(&ag.cfg) {
+                        let _ = win::atomic_write_json(&ag.dir.join("config.json"), &js);
+                    }
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                }
+                WorkerCmd::SetEffort(eff) => {
+                    ag.cfg.reasoning_effort = eff;
+                    if let Ok(js) = serde_json::to_value(&ag.cfg) {
+                        let _ = win::atomic_write_json(&ag.dir.join("config.json"), &js);
+                    }
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                }
+                WorkerCmd::Undo { force } => {
+                    let res = snaps.undo(force).map(|opt| opt.map(|(e, f)| (e.label, f)));
+                    let _ = ev_tx.send(WorkerEv::UndoResult { res });
+                }
+                WorkerCmd::RewindTo { turn_index, force } => {
+                    let entries = snaps.entries();
+                    let outcome: Result<(usize, Vec<(String, String)>), SnapshotError> =
+                        if let Some(target) = entries.get(turn_index) {
+                            match snaps.restore_to(&target.commit, target.end.as_deref(), force) {
+                                Ok(restored) => {
+                                    // Truncate snapshots & transcript back cleanly
+                                    let kept = entries[..turn_index].to_vec();
+                                    let _ = win::atomic_write_json(
+                                        &snaps.index_path,
+                                        &serde_json::to_value(&kept).unwrap_or(json!([])),
+                                    );
+                                    let mut cut = ag.items.len();
+                                    let mut seen_u = 0usize;
+                                    for (idx, it) in ag.items.iter().enumerate() {
+                                        if it.get("role").and_then(Value::as_str) == Some("user")
+                                            && !providers::user_item_text(it).starts_with("[harness]")
+                                        {
+                                            if seen_u == turn_index {
+                                                cut = idx;
+                                                break;
+                                            }
+                                            seen_u += 1;
+                                        }
+                                    }
+                                    ag.items.truncate(cut);
+                                    let _ = ag.save_transcript();
+                                    ag.meta.turn = turn_index as u64;
+                                    let _ = ag.save_meta();
+                                    ag.journal("rewind", json!({ "user_index": turn_index }));
+                                    Ok((turn_index, restored))
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            Ok((turn_index, Vec::new()))
+                        };
+                    let _ = ev_tx.send(WorkerEv::RewindResult {
+                        turn_index,
+                        res: outcome,
+                        state: snap_state(&ag, &cwd),
+                    });
+                }
+                WorkerCmd::ShareShellNote(note) => {
+                    let prov = ag.provider;
+                    ag.items.push(providers::user_item(prov, &note, &[]));
+                    let _ = ag.save_transcript();
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                }
+                WorkerCmd::SetTrust(trusted) => {
+                    let _ = session::set_trust(&cwd, trusted);
+                    ag.cfg.project_instructions = Some(trusted);
+                    if let Ok(js) = serde_json::to_value(&ag.cfg) {
+                        let _ = win::atomic_write_json(&ag.dir.join("config.json"), &js);
+                    }
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                    let _ = ev_tx.send(WorkerEv::Note {
+                        text: if trusted {
+                            format!("Trusted project folder: {}", cwd.display())
+                        } else {
+                            format!("Project instructions disabled for {}", cwd.display())
+                        },
+                        warn: !trusted,
+                    });
+                }
+                WorkerCmd::ForkSession => {
+                    let res = session::fork(&ag.dir, Some(&ag.items), None)
+                        .map_err(|e| e.to_string())
+                        .and_then(|nd| Agent::open(&nd).map_err(|e| e.to_string()).map(|na| (nd, na)));
+                    match res {
+                        Ok((nd, mut na)) => {
+                            na.cancel = ag.cancel.clone();
+                            na.inbox = ag.inbox.clone();
+                            na.steerable = true;
+                            ag = na;
+                            snaps = Snapshots::new(&ag.dir, &cwd);
+                            let _ = ev_tx.send(WorkerEv::Forked {
+                                res: Ok((nd, snap_state(&ag, &cwd))),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(WorkerEv::Forked { res: Err(e) });
+                        }
+                    }
+                }
+                WorkerCmd::NewSession => {
+                    let res = session::create(Some(&cwd), true, None, None)
+                        .map_err(|e| e.to_string())
+                        .and_then(|nd| Agent::open(&nd).map_err(|e| e.to_string()).map(|na| (nd, na)));
+                    match res {
+                        Ok((nd, mut na)) => {
+                            na.cancel = ag.cancel.clone();
+                            na.inbox = ag.inbox.clone();
+                            na.steerable = true;
+                            ag = na;
+                            snaps = Snapshots::new(&ag.dir, &cwd);
+                            let _ = ev_tx.send(WorkerEv::Forked {
+                                res: Ok((nd, snap_state(&ag, &cwd))),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(WorkerEv::Forked { res: Err(e) });
+                        }
+                    }
+                }
+                WorkerCmd::OpenSession(target_dir) => {
+                    match Agent::open(&target_dir) {
+                        Ok(mut na) => {
+                            na.cancel = ag.cancel.clone();
+                            na.inbox = ag.inbox.clone();
+                            na.steerable = true;
+                            ag = na;
+                            snaps = Snapshots::new(&ag.dir, &cwd);
+                            let _ = ev_tx.send(WorkerEv::Forked {
+                                res: Ok((target_dir, snap_state(&ag, &cwd))),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = ev_tx.send(WorkerEv::Forked { res: Err(e.to_string()) });
+                        }
+                    }
+                }
+                WorkerCmd::SaveTitle(title) => {
+                    let _ = session::set_title(&ag.dir, &title);
+                    let _ = ev_tx.send(WorkerEv::Note {
+                        text: format!("Session renamed to: {title}"),
+                        warn: false,
+                    });
+                }
+                WorkerCmd::SyncEdits => {
+                    ag.sync_transcript_edits("manual edit");
+                    let _ = ag.save_meta();
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                }
+            }
+        }
+    });
+
+    (cmd_tx, ev_rx)
+}
+
+#[derive(Clone)]
+struct SelectOption {
+    label: String,
+    hint: String,
+    value: String,
+}
+
+#[derive(Clone)]
+enum ModalKind {
+    Trust,
+    Model,
+    Effort,
+    Thinking,
+    Theme,
+    Resume { show_all: bool },
+    LoginService,
+    LogoutService,
+    Rewind,
+    ConflictUndo,
+    ConflictRewind { turn_index: usize },
+}
+
+enum ActiveModal {
+    Select {
+        title: String,
+        subtitle: String,
+        options: Vec<SelectOption>,
+        cursor: usize,
+        kind: ModalKind,
+    },
+    SecretInput {
+        title: String,
+        env_name: String,
+        preset_id: String,
+        buf: String,
+    },
+    ReverseHistory {
+        query: String,
+        matches: Vec<String>,
+        cursor: usize,
+    },
+}
+
+struct Composer {
+    text: String,
+    cursor: usize, // byte offset aligned to UTF-8 char boundary
+    pastes: Vec<(String, String)>, // (token e.g. "[Pasted text #1 +5 lines]", full_content)
+    images: Vec<(String, String, Vec<u8>)>, // (token e.g. "[Image #1]", filename, bytes)
+    paste_seq: usize,
+    image_seq: usize,
+    vim_enabled: bool,
+    vim_normal: bool,
+    history_idx: Option<usize>,
+    draft_saved: String,
+}
+
+impl Composer {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            cursor: 0,
+            pastes: Vec::new(),
+            images: Vec::new(),
+            paste_seq: 0,
+            image_seq: 0,
+            vim_enabled: false,
+            vim_normal: false,
+            history_idx: None,
+            draft_saved: String::new(),
+        }
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    fn insert_paste(&mut self, raw: &str) {
+        let lines = raw.lines().count().max(1);
+        if lines < 4 && raw.len() < 300 {
+            let norm = raw.replace("\r\n", "\n");
+            self.insert_str(&norm);
+            return;
+        }
+        self.paste_seq += 1;
+        let tok = format!("[Pasted text #{} +{lines} lines]", self.paste_seq);
+        self.pastes.push((tok.clone(), raw.to_string()));
+        self.insert_str(&tok);
+    }
+
+    fn attach_image(&mut self, name: String, bytes: Vec<u8>) -> String {
+        self.image_seq += 1;
+        let tok = format!("[Image #{}]", self.image_seq);
+        self.images.push((tok.clone(), name, bytes));
+        self.insert_str(&format!("{tok} "));
+        tok
+    }
+
+    /// Deletes character before cursor, or an entire `[Pasted text #N ...]` / `[Image #N]` token atomically.
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.text[..self.cursor];
+        for (tok, _) in &self.pastes {
+            if before.ends_with(tok) {
+                let start = self.cursor - tok.len();
+                self.text.replace_range(start..self.cursor, "");
+                self.cursor = start;
+                return;
+            }
+        }
+        for (tok, _, _) in &self.images {
+            if before.ends_with(tok) {
+                let start = self.cursor - tok.len();
+                self.text.replace_range(start..self.cursor, "");
+                self.cursor = start;
+                return;
+            }
+        }
+        if let Some((idx, _)) = before.char_indices().next_back() {
+            self.text.replace_range(idx..self.cursor, "");
+            self.cursor = idx;
+        }
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor > 0 {
+            if let Some((idx, _)) = self.text[..self.cursor].char_indices().next_back() {
+                self.cursor = idx;
+            }
+        }
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.text.len() {
+            if let Some(ch) = self.text[self.cursor..].chars().next() {
+                self.cursor += ch.len_utf8();
+            }
+        }
+    }
+
+    /// Moves cursor up one line in a multiline buffer; returns `false` if already on line 0.
+    fn move_line_up(&mut self) -> bool {
+        let before = &self.text[..self.cursor];
+        let Some(cur_nl) = before.rfind('\n') else {
+            return false;
+        };
+        let col_chars = before[cur_nl + 1..].chars().count();
+        let prev_start = before[..cur_nl].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prev_line = &self.text[prev_start..cur_nl];
+        let off = prev_line
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(prev_line.len());
+        self.cursor = prev_start + off;
+        true
+    }
+
+    /// Moves cursor down one line in a multiline buffer; returns `false` if already on last line.
+    fn move_line_down(&mut self) -> bool {
+        let before = &self.text[..self.cursor];
+        let cur_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let col_chars = before[cur_start..].chars().count();
+        let Some(next_nl_rel) = self.text[self.cursor..].find('\n') else {
+            return false;
+        };
+        let next_start = self.cursor + next_nl_rel + 1;
+        let next_end = self.text[next_start..]
+            .find('\n')
+            .map(|r| next_start + r)
+            .unwrap_or(self.text.len());
+        let next_line = &self.text[next_start..next_end];
+        let off = next_line
+            .char_indices()
+            .nth(col_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(next_line.len());
+        self.cursor = next_start + off;
+        true
+    }
+
+    fn delete_word_back(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.text[..self.cursor];
+        let trimmed = before.trim_end();
+        let cut = trimmed
+            .rfind(|c: char| c.is_whitespace() || c == '/' || c == '\\')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.text.replace_range(cut..self.cursor, "");
+        self.cursor = cut;
+    }
+
+    fn clear_and_take(&mut self) -> (String, Vec<(String, Vec<u8>)>) {
+        let mut expanded = std::mem::take(&mut self.text);
+        self.cursor = 0;
+        self.history_idx = None;
+        for (tok, body) in self.pastes.drain(..) {
+            expanded = expanded.replace(&tok, &body);
+        }
+        let mut imgs = Vec::new();
+        for (tok, name, bytes) in self.images.drain(..) {
+            if expanded.contains(&tok) {
+                expanded = expanded.replace(&tok, "");
+                imgs.push((name, bytes));
+            }
+        }
+        (expanded, imgs)
+    }
+
+    fn active_at_query(&self) -> Option<(usize, String)> {
+        let before = &self.text[..self.cursor];
+        let last_at = before.rfind('@')?;
+        if last_at > 0 && !before[..last_at].chars().next_back().unwrap_or(' ').is_whitespace() {
+            return None;
+        }
+        let query = &before[last_at + 1..];
+        if query.contains(char::is_whitespace) {
+            return None;
+        }
+        Some((last_at, query.to_string()))
+    }
+}
+
+pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<String>) -> io::Result<i32> {
+    let settings = session::load_settings();
+    let mut theme_mode = settings
+        .get("theme")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .to_string();
+    let mut pal = style::palette_for(&theme_mode);
+    let mut thinking_mode = settings
+        .get("thinking_display")
+        .and_then(Value::as_str)
+        .unwrap_or("titles")
+        .to_string();
+    let bar_style = settings
+        .get("context_bar")
+        .and_then(Value::as_str)
+        .unwrap_or("block")
+        .to_string();
+
+    let mut ag = Agent::open(&session_dir).map_err(io::Error::other)?;
+    hooks::attach(&mut ag, &settings, &cwd);
+
+    let initial_state = snap_state(&ag, &cwd);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let inbox = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let steer_tx = Arc::new(Mutex::new(Vec::new()));
+    let (cmd_tx, mut ev_rx) =
+        spawn_agent_worker(ag, cwd.clone(), cancel.clone(), inbox.clone(), steer_tx.clone());
+
+    let mut state = initial_state;
+    let mut blocks: Vec<LogBlock> = Vec::new();
+
+    let (cols_u, _rows_u) = terminal::size().unwrap_or((100, 32));
+    let cols = cols_u as usize;
+    blocks.push(LogBlock::Banner(brand::banner_lines(
+        cols,
+        &state.cfg.model,
+        &state.cfg.reasoning_effort,
+        providers::format_name(&state.cfg.provider),
+        &cwd.to_string_lossy(),
+        &state.session_id,
+        &pal,
+    )));
+    // Replay previous turns if resuming an existing session
+    let past_timeline = export::timeline(&state.dir);
+    if !past_timeline.is_empty() {
+        blocks.extend(render::replay_blocks(&past_timeline, 40));
+    }
+
+    let mut guard = ScreenGuard::enter(true)?;
+    let mut composer = Composer::new();
+    let mut file_index = inputs::FileIndex::new(cwd.clone());
+    let mut history = inputs::ProjectHistory::load(&cwd);
+    let taken_cmds: Vec<&str> = BUILTIN_COMMANDS.iter().map(|(c, _)| *c).collect();
+    let mut trusted_loaded = session::trust(&cwd) == Some(true);
+    let mut user_cmds = usercommands::available(&cwd, trusted_loaded, &taken_cmds);
+
+    let mut expanded = false;
+    let mut follow_tail = true;
+    let mut scroll_from_bottom: usize = 0;
+    let mut busy = false;
+    let mut busy_since = Instant::now();
+    let mut activity_label = String::new();
+    let mut queued_preview: Vec<String> = Vec::new();
+    let mut streaming_text = String::new();
+    let mut streaming_thinking = String::new();
+    let mut active_group: Option<Vec<CommandEntry>> = None;
+    let mut last_reply = String::new();
+    let mut last_esc: Option<Instant> = None;
+    let mut slam = SlamStage::default();
+    let mut status_flash: Option<(String, Instant)> = None;
+    let mut shell_rx: Option<mpsc::UnboundedReceiver<String>> = None;
+    let mut shell_exit_rx: Option<tokio::sync::oneshot::Receiver<(String, bool, i32)>> = None;
+
+    // Search state (`Ctrl+F`)
+    let mut search_active = false;
+    let mut search_query = String::new();
+    let mut search_match_idx: usize = 0;
+
+    // Popup completion state (`/` or `@`)
+    let mut popup_cursor: usize = 0;
+
+    // Mouse selection span
+    let mut sel_anchor: Option<(usize, usize)> = None;
+    let mut sel_end: Option<(usize, usize)> = None;
+
+    // Active modal
+    let mut modal: Option<ActiveModal> = None;
+    if session::trust(&cwd).is_none() {
+        modal = Some(ActiveModal::Select {
+            title: "Trust this project folder?".into(),
+            subtitle: format!(
+                "Load AGENTS.md, CLAUDE.md, skills, hooks, and project MCP servers in {}",
+                cwd.display()
+            ),
+            options: vec![
+                SelectOption {
+                    label: "Yes, trust this project".into(),
+                    hint: "recommended for your own repos".into(),
+                    value: "yes".into(),
+                },
+                SelectOption {
+                    label: "No, keep restricted".into(),
+                    hint: "ignore project instructions and hooks".into(),
+                    value: "no".into(),
+                },
+            ],
+            cursor: 0,
+            kind: ModalKind::Trust,
+        });
+    }
+
+    if let Some(first_prompt) = first {
+        let p = first_prompt.trim().to_string();
+        if !p.is_empty() {
+            history.append(&p);
+            blocks.push(LogBlock::User { text: p.clone(), images: 0 });
+            busy = true;
+            busy_since = Instant::now();
+            activity_label = "Thinking".into();
+            let _ = cmd_tx.send(WorkerCmd::RunTurn {
+                text: p,
+                images: Vec::new(),
+                pre_turn_context: true,
+            });
+        }
+    }
+
+    let mut tick_phase: f64 = 0.0;
+    let mut dirty = true;
+    let mut cached_layout_key: (usize, bool, String, bool) = (0, false, String::new(), false);
+    let mut cached_blocks_len: usize = 0;
+    let mut cached_static_lines: Vec<String> = Vec::new();
+    let mut cached_static_snippets: Vec<String> = Vec::new();
+    let mut rendered_lines_cache: Vec<String> = Vec::new();
+    let mut code_snippets_cache: Vec<String> = Vec::new();
+
+    'main: loop {
+        // 1) Drain async agent worker events
+        while let Ok(ev) = ev_rx.try_recv() {
+            dirty = true;
+            match ev {
+                WorkerEv::Agent(aev) => match aev {
+                    AgentEvent::ModelCall { model, .. } => {
+                        activity_label = format!("Calling {model}");
+                    }
+                    AgentEvent::Stream(sig) => match sig {
+                        StreamSignal::TextDelta(d) => {
+                            if let Some(items) = active_group.take() {
+                                blocks.push(LogBlock::CommandGroup { items });
+                            }
+                            if !streaming_thinking.is_empty() {
+                                let title = streaming_thinking
+                                    .lines()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("Thinking")
+                                    .to_string();
+                                blocks.push(LogBlock::Thinking {
+                                    title,
+                                    body: std::mem::take(&mut streaming_thinking),
+                                });
+                            }
+                            streaming_text.push_str(&d);
+                            activity_label = "Responding".into();
+                        }
+                        StreamSignal::ReasoningDelta(d) => {
+                            streaming_thinking.push_str(&d);
+                            activity_label = "Thinking".into();
+                        }
+                        StreamSignal::ReasoningStart => {
+                            activity_label = "Thinking".into();
+                        }
+                        StreamSignal::ReasoningDone => {
+                            if !streaming_thinking.is_empty() {
+                                let title = streaming_thinking
+                                    .lines()
+                                    .find(|l| !l.trim().is_empty())
+                                    .unwrap_or("Thinking")
+                                    .to_string();
+                                blocks.push(LogBlock::Thinking {
+                                    title,
+                                    body: std::mem::take(&mut streaming_thinking),
+                                });
+                            }
+                        }
+                        StreamSignal::TransportFallback(msg) => {
+                            blocks.push(LogBlock::Note { text: msg, warn: true });
+                        }
+                        _ => {}
+                    },
+                    AgentEvent::ToolStart { name, args, .. } => {
+                        if !streaming_text.trim().is_empty() {
+                            blocks.push(LogBlock::Assistant {
+                                text: std::mem::take(&mut streaming_text),
+                            });
+                        }
+                        let cmd = args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&name)
+                            .to_string();
+                        let desc = args
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        activity_label = if desc.is_empty() { "Running command".into() } else { desc.clone() };
+                        let entry = CommandEntry {
+                            command: cmd,
+                            description: desc,
+                            output: String::new(),
+                            exit_code: None,
+                            done: false,
+                        };
+                        active_group.get_or_insert_with(Vec::new).push(entry);
+                    }
+                    AgentEvent::ToolEnd { result, .. } => {
+                        let parsed: Value = serde_json::from_str(&result).unwrap_or(json!({}));
+                        let exit = parsed.get("exit_code").and_then(Value::as_i64).map(|c| c as i32);
+                        let out_txt = export::bash_output_text(&parsed, 8000);
+                        if let Some(grp) = active_group.as_mut() {
+                            if let Some(last) = grp.last_mut().filter(|e| !e.done) {
+                                last.exit_code = exit;
+                                last.output = out_txt;
+                                last.done = true;
+                            }
+                        }
+                    }
+                    AgentEvent::Retry { attempt, max, wait_s, reason } => {
+                        activity_label = format!("Retry {attempt}/{max} in {wait_s:.1}s");
+                        blocks.push(LogBlock::Note {
+                            text: format!("Retry {attempt}/{max}: {reason}"),
+                            warn: true,
+                        });
+                    }
+                    AgentEvent::CompactionStart { tokens_before, reason } => {
+                        activity_label = "Compacting context".into();
+                        blocks.push(LogBlock::Note {
+                            text: format!("Compacting context ({} tok, {reason})…", meter::format_tokens(tokens_before)),
+                            warn: false,
+                        });
+                    }
+                    AgentEvent::Compaction {
+                        tokens_before,
+                        estimated_after,
+                        error,
+                        fallback,
+                    } => {
+                        let msg = if let Some(err) = error {
+                            format!("Compaction error: {err}")
+                        } else if fallback {
+                            format!(
+                                "Compacted context locally ({} -> ~{} tok)",
+                                meter::format_tokens(tokens_before),
+                                meter::format_tokens(estimated_after)
+                            )
+                        } else {
+                            format!(
+                                "Compacted context ({} -> ~{} tok)",
+                                meter::format_tokens(tokens_before),
+                                meter::format_tokens(estimated_after)
+                            )
+                        };
+                        blocks.push(LogBlock::Note { text: msg, warn: false });
+                    }
+                    AgentEvent::TranscriptEdit {
+                        when,
+                        tokens_before,
+                        tokens_after_est,
+                        ..
+                    } => {
+                        blocks.push(LogBlock::Note {
+                            text: format!(
+                                "Transcript edited ({when}): {} -> ~{} tok",
+                                meter::format_tokens(tokens_before.unwrap_or(0)),
+                                meter::format_tokens(tokens_after_est.unwrap_or(0))
+                            ),
+                            warn: false,
+                        });
+                    }
+                    AgentEvent::Delivered { text, steered } => {
+                        if let Some(pos) = queued_preview.iter().position(|q| q == &text) {
+                            queued_preview.remove(pos);
+                        }
+                        if steered {
+                            blocks.push(LogBlock::Note {
+                                text: format!("Delivered mid-turn follow-up: {}", style::clip(&text, 60)),
+                                warn: false,
+                            });
+                        }
+                    }
+                    _ => {}
+                },
+                WorkerEv::TurnDone { reply, state: st } => {
+                    busy = false;
+                    queued_preview.clear();
+                    state = st;
+                    if let Some(items) = active_group.take() {
+                        blocks.push(LogBlock::CommandGroup { items });
+                    }
+                    if !streaming_thinking.is_empty() {
+                        let title = streaming_thinking
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("Thinking")
+                            .to_string();
+                        blocks.push(LogBlock::Thinking {
+                            title,
+                            body: std::mem::take(&mut streaming_thinking),
+                        });
+                    }
+                    match reply {
+                        Ok(rep) => {
+                            let final_txt = if !streaming_text.trim().is_empty() {
+                                std::mem::take(&mut streaming_text)
+                            } else {
+                                rep
+                            };
+                            if !final_txt.trim().is_empty() {
+                                last_reply = final_txt.clone();
+                                blocks.push(LogBlock::Assistant { text: final_txt });
+                            }
+                            let elapsed = busy_since.elapsed().as_secs_f64();
+                            if elapsed >= 20.0 {
+                                slam.trigger(format!("Done in {elapsed:.1}s"));
+                            }
+                        }
+                        Err(err) => {
+                            streaming_text.clear();
+                            blocks.push(LogBlock::Error { text: err });
+                        }
+                    }
+                }
+                WorkerEv::StateSync(st) => {
+                    state = st;
+                    if !trusted_loaded && state.cfg.project_instructions == Some(true) {
+                        trusted_loaded = true;
+                        user_cmds = usercommands::available(&cwd, true, &taken_cmds);
+                    }
+                }
+                WorkerEv::UndoResult { res } => match res {
+                    Ok(Some((label, changed))) => {
+                        blocks.push(LogBlock::Note {
+                            text: format!("Undid `{label}` ({} file(s) restored)", changed.len()),
+                            warn: false,
+                        });
+                    }
+                    Ok(None) => {
+                        blocks.push(LogBlock::Note {
+                            text: "Nothing to undo in this session.".into(),
+                            warn: false,
+                        });
+                    }
+                    Err(SnapshotError::Conflict(paths)) => {
+                        modal = Some(ActiveModal::Select {
+                            title: "3-way merge conflict on undo".into(),
+                            subtitle: format!("Files also modified manually: {}", paths.join(", ")),
+                            options: vec![
+                                SelectOption { label: "Cancel undo (keep my manual edits)".into(), hint: "".into(), value: "cancel".into() },
+                                SelectOption { label: "Force restore (overwrite manual edits)".into(), hint: "".into(), value: "force".into() },
+                            ],
+                            cursor: 0,
+                            kind: ModalKind::ConflictUndo,
+                        });
+                    }
+                    Err(SnapshotError::Failed(e)) => {
+                        blocks.push(LogBlock::Error { text: format!("Undo failed: {e}") });
+                    }
+                },
+                WorkerEv::RewindResult { turn_index, res, state: st } => {
+                    state = st;
+                    match res {
+                        Ok((turn_idx, changed)) => {
+                            // Also trim displayed LogBlocks back to turn_index user message
+                            let mut seen_u = 0usize;
+                            let mut keep_n = blocks.len();
+                            for (bi, b) in blocks.iter().enumerate() {
+                                if matches!(b, LogBlock::User { .. }) {
+                                    if seen_u == turn_idx {
+                                        keep_n = bi;
+                                        break;
+                                    }
+                                    seen_u += 1;
+                                }
+                            }
+                            blocks.truncate(keep_n);
+                            cached_blocks_len = 0;
+                            blocks.push(LogBlock::Note {
+                                text: format!("Rewound to before turn {} ({} file(s) restored).", turn_idx + 1, changed.len()),
+                                warn: false,
+                            });
+                        }
+                        Err(SnapshotError::Conflict(paths)) => {
+                            modal = Some(ActiveModal::Select {
+                                title: "3-way merge conflict on rewind".into(),
+                                subtitle: format!("Manual edits conflict in: {}", paths.join(", ")),
+                                options: vec![
+                                    SelectOption { label: "Cancel rewind".into(), hint: "".into(), value: "cancel".into() },
+                                    SelectOption { label: "Force rewind (overwrite manual edits)".into(), hint: "".into(), value: "force".into() },
+                                ],
+                                cursor: 0,
+                                kind: ModalKind::ConflictRewind { turn_index },
+                            });
+                        }
+                        Err(SnapshotError::Failed(e)) => {
+                            blocks.push(LogBlock::Error { text: format!("Rewind failed: {e}") });
+                        }
+                    }
+                }
+                WorkerEv::Forked { res } => match res {
+                    Ok((nd, st)) => {
+                        state = st;
+                        cached_blocks_len = 0;
+                        let sid = nd.file_name().unwrap_or_default().to_string_lossy();
+                        blocks.push(LogBlock::Note {
+                            text: format!("Switched to session {sid}"),
+                            warn: false,
+                        });
+                    }
+                    Err(e) => {
+                        blocks.push(LogBlock::Error { text: format!("Session action failed: {e}") });
+                    }
+                },
+                WorkerEv::Note { text, warn } => {
+                    blocks.push(LogBlock::Note { text, warn });
+                }
+            }
+        }
+
+        // Drain live `!` / `!!` shell lines if active
+        if let Some(rx) = shell_rx.as_mut() {
+            while let Ok(line) = rx.try_recv() {
+                let bcount = blocks.len();
+                if let Some(LogBlock::ShellRun { lines, .. }) = blocks.last_mut() {
+                    lines.push(line);
+                    cached_blocks_len = cached_blocks_len.min(bcount.saturating_sub(1));
+                    dirty = true;
+                }
+            }
+        }
+        if let Some(erx) = shell_exit_rx.as_mut() {
+            if let Ok((cmdline, share, code)) = erx.try_recv() {
+                shell_rx = None;
+                shell_exit_rx = None;
+                dirty = true;
+                let bcount = blocks.len();
+                if let Some(LogBlock::ShellRun { lines, exit_code, .. }) = blocks.last_mut() {
+                    *exit_code = Some(code);
+                    cached_blocks_len = cached_blocks_len.min(bcount.saturating_sub(1));
+                    if share {
+                        let body = lines.join("\n");
+                        let clipped = win::truncate_middle(&body, 16_000, None);
+                        let note = format!("I ran this command in {}.\n$ {cmdline}\n{clipped}\n[exit {code}]", cwd.display());
+                        let _ = cmd_tx.send(WorkerCmd::ShareShellNote(note));
+                    }
+                }
+            }
+        }
+
+        // 2) Render conversation log + overlay + input area onto alternate screen
+        let (cw_u, ch_u) = terminal::size().unwrap_or((100, 32));
+        let cols = (cw_u as usize).max(24);
+        let rows = (ch_u as usize).max(10);
+
+        let flash_active = status_flash
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(3));
+        if status_flash.is_some() && !flash_active {
+            status_flash = None;
+            dirty = true;
+        }
+
+        let cur_key = (cols, expanded, thinking_mode.clone(), pal.is_dark);
+        if dirty || cur_key != cached_layout_key || busy || slam.active {
+            if cur_key != cached_layout_key || blocks.len() < cached_blocks_len {
+                cached_layout_key = cur_key;
+                cached_blocks_len = 0;
+                cached_static_lines.clear();
+                cached_static_snippets.clear();
+            }
+            if blocks.len() > cached_blocks_len {
+                for blk in &blocks[cached_blocks_len..] {
+                    cached_static_lines.extend(render::render_block(
+                        blk,
+                        cols,
+                        expanded,
+                        &thinking_mode,
+                        &pal,
+                        &mut cached_static_snippets,
+                    ));
+                }
+                cached_blocks_len = blocks.len();
+            }
+
+            code_snippets_cache = cached_static_snippets.clone();
+            let mut all_lines = cached_static_lines.clone();
+            if let Some(grp) = &active_group {
+                all_lines.extend(render::render_block(
+                    &LogBlock::CommandGroup { items: grp.clone() },
+                    cols,
+                    expanded,
+                    &thinking_mode,
+                    &pal,
+                    &mut code_snippets_cache,
+                ));
+            }
+            if !streaming_thinking.is_empty() && thinking_mode != "off" {
+                let preview_t = streaming_thinking.lines().last().unwrap_or("Thinking");
+                all_lines.push(format!(
+                    "  {}\x1b[3m· {}\x1b[0m{}",
+                    style::fg(pal.dim),
+                    style::clip(preview_t, cols.saturating_sub(6)),
+                    style::reset()
+                ));
+            }
+            if !streaming_text.is_empty() {
+                all_lines.extend(render::render_block(
+                    &LogBlock::Assistant { text: streaming_text.clone() },
+                    cols,
+                    expanded,
+                    &thinking_mode,
+                    &pal,
+                    &mut code_snippets_cache,
+                ));
+            }
+            rendered_lines_cache = all_lines;
+        }
+        let all_lines = &rendered_lines_cache;
+
+        // Build bottom chrome rows (slam + activity + queue + popup + composer + footer)
+        let mut chrome: Vec<String> = Vec::new();
+        if slam.active {
+            chrome.extend(slam.render(cols, &pal));
+        }
+        if busy {
+            let secs = busy_since.elapsed().as_secs();
+            let txt = format!("● {activity_label}… ({secs}s)");
+            let shim = meter::shimmer(&txt, tick_phase, pal.muted, pal.accent);
+            let hint = if !expanded { "  Esc interrupt · Ctrl+O expand" } else { "  Esc interrupt" };
+            chrome.push(format!(
+                "  {shim}{hint_c}{hint}{}",
+                style::reset(),
+                hint_c = style::fg(pal.dim)
+            ));
+        }
+        for q in &queued_preview {
+            chrome.push(format!(
+                "  {}↳ queued: {}{}",
+                style::fg(pal.warn),
+                style::clip(q, cols.saturating_sub(14)),
+                style::reset()
+            ));
+        }
+        if let Some((msg, at)) = &status_flash {
+            if at.elapsed() < Duration::from_secs(3) {
+                chrome.push(format!("  {}{msg}{}", style::fg(pal.good), style::reset()));
+            }
+        }
+        if search_active {
+            let matches: Vec<usize> = all_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    !search_query.is_empty()
+                        && style::clean_text(l)
+                            .to_ascii_lowercase()
+                            .contains(&search_query.to_ascii_lowercase())
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let count_info = if matches.is_empty() {
+                "0 matches".into()
+            } else {
+                format!("{}/{}", (search_match_idx % matches.len()) + 1, matches.len())
+            };
+            chrome.push(format!(
+                "  {}Ctrl+F find: {}{search_query}{}  {}({count_info} · Enter next · Esc close){}",
+                style::fg(pal.accent),
+                style::fg(pal.text),
+                style::reset(),
+                style::fg(pal.dim),
+                style::reset()
+            ));
+        }
+
+        // Autocomplete popup rows (`/` slash commands or `@` files)
+        let completions = current_completions(&composer, &user_cmds, &mut file_index);
+        if !completions.is_empty() && modal.is_none() {
+            if popup_cursor >= completions.len() {
+                popup_cursor = 0;
+            }
+            let max_show = 7usize.min(completions.len());
+            let win_start = popup_cursor.saturating_sub(max_show / 2).min(completions.len().saturating_sub(max_show));
+            for (rel_i, (item, desc)) in completions.iter().enumerate().skip(win_start).take(max_show) {
+                let sel = rel_i == popup_cursor;
+                let line_txt = if desc.is_empty() {
+                    item.clone()
+                } else {
+                    format!("{item:<18}  {desc}")
+                };
+                if sel {
+                    let clip_s = style::clip(&line_txt, cols.saturating_sub(6));
+                    let pad = " ".repeat(cols.saturating_sub(4 + style::str_width(&clip_s)));
+                    chrome.push(format!(
+                        "  {}{}{clip_s}{pad}{}",
+                        style::bg(pal.surface),
+                        style::fg(pal.accent),
+                        style::reset()
+                    ));
+                } else {
+                    chrome.push(format!(
+                        "  {}{}{}",
+                        style::fg(pal.muted),
+                        style::clip(&line_txt, cols.saturating_sub(4)),
+                        style::reset()
+                    ));
+                }
+            }
+        }
+
+        // Modal overlay or Composer box
+        if let Some(m) = &modal {
+            chrome.extend(render_modal(m, cols, &pal));
+        } else {
+            chrome.push(format!("  {}{}{}", style::fg(pal.rule), "─".repeat(cols.saturating_sub(4)), style::reset()));
+            let comp_lines: Vec<&str> = if composer.text.is_empty() {
+                vec![""]
+            } else {
+                composer.text.split('\n').collect()
+            };
+            let max_comp = 6usize;
+            let show_start = comp_lines.len().saturating_sub(max_comp);
+            for (li, l) in comp_lines.iter().enumerate().skip(show_start) {
+                let pfx = if li == 0 {
+                    if composer.vim_enabled && composer.vim_normal {
+                        "N› "
+                    } else {
+                        "› "
+                    }
+                } else {
+                    "  "
+                };
+                let body = if composer.text.is_empty() {
+                    format!(
+                        "{}Message Freehand (/help, @file, !cmd, Ctrl+V image)…{}",
+                        style::fg(pal.dim),
+                        style::reset()
+                    )
+                } else {
+                    style::clip(l, cols.saturating_sub(6))
+                };
+                chrome.push(format!(
+                    "  {}{pfx}{}{body}{}",
+                    style::fg(pal.accent),
+                    style::fg(pal.text),
+                    style::reset()
+                ));
+            }
+            if state.cfg.status_line {
+                let eff = if state.cfg.reasoning_effort.is_empty() {
+                    "default"
+                } else {
+                    &state.cfg.reasoning_effort
+                };
+                let bar = meter::context_bar(
+                    state.meta.last_context_tokens,
+                    state.cfg.context_window,
+                    12,
+                    &bar_style,
+                    &pal,
+                );
+                let mut badges = String::new();
+                if composer.vim_enabled {
+                    badges.push_str(if composer.vim_normal { " [VIM:N]" } else { " [VIM:I]" });
+                }
+                if !guard.mouse {
+                    badges.push_str(" [mouse off]");
+                }
+                if expanded {
+                    badges.push_str(" [expanded]");
+                }
+                let cost_str = if state.meta.cost_known {
+                    format!("${:.4}", state.meta.cost_usd)
+                } else {
+                    "cost n/a".into()
+                };
+                let foot = format!(
+                    "  {}{}{} ({eff})  {}│{}  {bar}  {}│{}  {}{cost_str}{badges}{}",
+                    style::fg(pal.accent_soft),
+                    state.cfg.model,
+                    style::reset(),
+                    style::fg(pal.rule),
+                    style::reset(),
+                    style::fg(pal.rule),
+                    style::reset(),
+                    style::fg(pal.muted),
+                    style::reset(),
+                );
+                chrome.push(foot);
+            }
+        }
+
+        let log_height = rows.saturating_sub(chrome.len()).max(3);
+        let max_scroll = all_lines.len().saturating_sub(log_height);
+        if follow_tail {
+            scroll_from_bottom = 0;
+        } else {
+            scroll_from_bottom = scroll_from_bottom.min(max_scroll);
+        }
+        let view_start = max_scroll.saturating_sub(scroll_from_bottom);
+        let view_end = (view_start + log_height).min(all_lines.len());
+
+        // Paint full frame only when dirty or animating
+        if dirty || busy || slam.active {
+            dirty = false;
+            let mut out = io::stdout();
+            let _ = queue!(out, cursor::MoveTo(0, 0));
+            for row_i in 0..log_height {
+                let line_idx = view_start + row_i;
+                let _ = queue!(out, terminal::Clear(ClearType::CurrentLine));
+                if line_idx < view_end {
+                    let mut line_s = all_lines[line_idx].clone();
+                    if search_active && !search_query.is_empty() {
+                        let plain = style::clean_text(&line_s);
+                        if plain.to_ascii_lowercase().contains(&search_query.to_ascii_lowercase()) {
+                            line_s = format!("{}{}{}", style::bg(pal.surface), line_s, style::reset());
+                        }
+                    }
+                    let _ = write!(out, "{line_s}");
+                }
+                let _ = write!(out, "\r\n");
+            }
+            for (ci, c_line) in chrome.iter().enumerate() {
+                let _ = queue!(out, terminal::Clear(ClearType::CurrentLine));
+                let _ = write!(out, "{c_line}");
+                if ci + 1 < chrome.len() {
+                    let _ = write!(out, "\r\n");
+                }
+            }
+            if modal.is_none() && !search_active {
+                let prefix_txt = &composer.text[..composer.cursor];
+                let cursor_row_in_buf = prefix_txt.matches('\n').count();
+                let comp_lines_total = composer.text.split('\n').count().max(1);
+                let show_start = comp_lines_total.saturating_sub(6);
+                if cursor_row_in_buf >= show_start {
+                    let vis_row_idx = cursor_row_in_buf - show_start;
+                    let line_start = prefix_txt.rfind('\n').map(|i| i + 1).unwrap_or(0);
+                    let col_off = 4 + style::str_width(&prefix_txt[line_start..]);
+                    let footer_extra = usize::from(state.cfg.status_line);
+                    let comp_top_row = log_height + chrome.len() - comp_lines_total.min(6) - footer_extra;
+                    let target_r = (comp_top_row + vis_row_idx) as u16;
+                    let target_c = (col_off.min(cols.saturating_sub(1))) as u16;
+                    let _ = queue!(out, cursor::MoveTo(target_c, target_r), cursor::Show);
+                } else {
+                    let _ = queue!(out, cursor::Hide);
+                }
+            } else {
+                let _ = queue!(out, cursor::Hide);
+            }
+            let _ = out.flush();
+        }
+
+        // 3) Advance animation / poll keyboard & mouse events
+        let wait_ms = if busy || slam.active { 33 } else { 80 };
+        tick_phase += 0.06;
+        slam.tick();
+
+        if event::poll(Duration::from_millis(wait_ms))? {
+            dirty = true;
+            match event::read()? {
+                Event::Paste(pasted) => {
+                    if let Some(ActiveModal::SecretInput { buf, .. }) = modal.as_mut() {
+                        buf.push_str(pasted.trim());
+                    } else if modal.is_none() {
+                        composer.insert_paste(&pasted);
+                    }
+                }
+                Event::Mouse(me) => match me.kind {
+                    MouseEventKind::ScrollUp => {
+                        follow_tail = false;
+                        scroll_from_bottom = (scroll_from_bottom + 3).min(max_scroll);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        scroll_from_bottom = scroll_from_bottom.saturating_sub(3);
+                        if scroll_from_bottom == 0 {
+                            follow_tail = true;
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let r = me.row as usize;
+                        if r < log_height && view_start + r < view_end {
+                            sel_anchor = Some((view_start + r, me.column as usize));
+                            sel_end = sel_anchor;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        let r = (me.row as usize).min(log_height.saturating_sub(1));
+                        if sel_anchor.is_some() && view_start + r < all_lines.len() {
+                            sel_end = Some((view_start + r, me.column as usize));
+                        }
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if let (Some(a), Some(b)) = (sel_anchor.take(), sel_end.take()) {
+                            let (lo, hi) = if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) };
+                            if hi > lo || (b.1.abs_diff(a.1) >= 2) {
+                                let picked: Vec<String> = (lo..=hi.min(all_lines.len().saturating_sub(1)))
+                                    .map(|idx| style::clean_text(&all_lines[idx]).trim_end().to_string())
+                                    .collect();
+                                let clip_txt = picked.join("\n");
+                                if !clip_txt.trim().is_empty() && clipboard::copy_text(&clip_txt).is_ok() {
+                                    status_flash = Some((format!("Copied {} line(s)", picked.len()), Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Key(ke) if ke.kind == KeyEventKind::Press || ke.kind == KeyEventKind::Repeat => {
+                    if let Some(m) = modal.take() {
+                        match handle_modal_key(
+                            m,
+                            ke,
+                            &mut theme_mode,
+                            &mut thinking_mode,
+                            &mut pal,
+                            &state,
+                            &cwd,
+                            &cmd_tx,
+                            &mut blocks,
+                        )
+                        .await
+                        {
+                            ModalAction::Keep(m2) => modal = Some(m2),
+                            ModalAction::Close => {}
+                            ModalAction::InsertComposer(txt) => {
+                                composer.insert_str(&txt);
+                            }
+                        }
+                        continue;
+                    }
+
+                    if search_active {
+                        match ke.code {
+                            KeyCode::Esc => search_active = false,
+                            KeyCode::Enter => {
+                                let matches: Vec<usize> = all_lines
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, l)| {
+                                        !search_query.is_empty()
+                                            && style::clean_text(l)
+                                                .to_ascii_lowercase()
+                                                .contains(&search_query.to_ascii_lowercase())
+                                    })
+                                    .map(|(i, _)| i)
+                                    .collect();
+                                if !matches.is_empty() {
+                                    search_match_idx = (search_match_idx + 1) % matches.len();
+                                    let target = matches[search_match_idx];
+                                    follow_tail = false;
+                                    scroll_from_bottom = all_lines.len().saturating_sub(target + log_height / 2).min(max_scroll);
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                search_query.pop();
+                            }
+                            KeyCode::Char(c) if !ke.modifiers.contains(KeyModifiers::CONTROL) => {
+                                search_query.push(c);
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // Global shortcuts
+                    if ke.modifiers.contains(KeyModifiers::CONTROL) {
+                        match ke.code {
+                            KeyCode::Char('d') | KeyCode::Char('D') if composer.text.is_empty() => break 'main,
+                            KeyCode::Char('c') | KeyCode::Char('C') => {
+                                if busy {
+                                    cancel.store(true, Ordering::SeqCst);
+                                } else if composer.text.is_empty() {
+                                    break 'main;
+                                } else {
+                                    composer.text.clear();
+                                    composer.cursor = 0;
+                                }
+                                continue;
+                            }
+                            KeyCode::Char('o') | KeyCode::Char('O') => {
+                                expanded = !expanded;
+                                continue;
+                            }
+                            KeyCode::Char('f') | KeyCode::Char('F') => {
+                                search_active = true;
+                                search_query.clear();
+                                search_match_idx = 0;
+                                continue;
+                            }
+                            KeyCode::Char('r') | KeyCode::Char('R') => {
+                                let all: Vec<String> = history.ordered().into_iter().map(|e| e.text).collect();
+                                modal = Some(ActiveModal::ReverseHistory {
+                                    query: String::new(),
+                                    matches: all,
+                                    cursor: 0,
+                                });
+                                continue;
+                            }
+                            KeyCode::Char('g') | KeyCode::Char('G') => {
+                                // Open $VISUAL / $EDITOR / notepad.exe cleanly after pausing alternate screen
+                                let tmp = win::home_dir().join("scratch").join("draft.md");
+                                let _ = fs::create_dir_all(tmp.parent().unwrap());
+                                let _ = fs::write(&tmp, &composer.text);
+                                let _ = terminal::disable_raw_mode();
+                                let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+                                open_in_editor(&tmp);
+                                let _ = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste);
+                                let _ = terminal::enable_raw_mode();
+                                if guard.mouse {
+                                    let _ = execute!(io::stdout(), EnableMouseCapture);
+                                }
+                                if let Ok(edited) = fs::read_to_string(&tmp) {
+                                    composer.text = edited.trim_end_matches('\n').to_string();
+                                    composer.cursor = composer.text.len();
+                                }
+                                continue;
+                            }
+                            KeyCode::Char('v') | KeyCode::Char('V') => {
+                                if let Some(png) = clipboard::read_image_png() {
+                                    match attachments::prepare(&png, state.cfg.image_max_bytes) {
+                                        Ok(prep) => {
+                                            composer.attach_image("clipboard.png".into(), prep);
+                                        }
+                                        Err(e) => blocks.push(LogBlock::Error { text: e }),
+                                    }
+                                } else if let Some(txt) = clipboard::read_text() {
+                                    composer.insert_paste(&txt);
+                                }
+                                continue;
+                            }
+                            KeyCode::Char('w') | KeyCode::Char('W') => {
+                                composer.delete_word_back();
+                                continue;
+                            }
+                            KeyCode::Char('j') | KeyCode::Char('J') => {
+                                composer.insert_str("\n");
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if ke.modifiers.contains(KeyModifiers::ALT) && matches!(ke.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+                        modal = Some(build_model_modal(&state));
+                        continue;
+                    }
+
+                    // Page scroll & Esc
+                    match ke.code {
+                        KeyCode::PageUp => {
+                            follow_tail = false;
+                            scroll_from_bottom = (scroll_from_bottom + (log_height / 2).max(1)).min(max_scroll);
+                            continue;
+                        }
+                        KeyCode::PageDown => {
+                            scroll_from_bottom = scroll_from_bottom.saturating_sub((log_height / 2).max(1));
+                            if scroll_from_bottom == 0 {
+                                follow_tail = true;
+                            }
+                            continue;
+                        }
+                        KeyCode::Esc => {
+                            if busy {
+                                cancel.store(true, Ordering::SeqCst);
+                                last_esc = None;
+                            } else if !completions.is_empty() {
+                                composer.text.clear();
+                                composer.cursor = 0;
+                            } else if composer.vim_enabled && !composer.vim_normal {
+                                composer.vim_normal = true;
+                            } else {
+                                let now = Instant::now();
+                                if let Some(prev) = last_esc {
+                                    if now.duration_since(prev) < Duration::from_millis(650) {
+                                        last_esc = None;
+                                        modal = Some(build_rewind_modal(&state.dir, &cwd));
+                                        continue;
+                                    }
+                                }
+                                last_esc = Some(now);
+                                status_flash = Some(("Press Esc again to rewind turn".into(), Instant::now()));
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    // Autocomplete popup accept / move
+                    if !completions.is_empty() {
+                        match ke.code {
+                            KeyCode::Up => {
+                                popup_cursor = popup_cursor.saturating_sub(1);
+                                continue;
+                            }
+                            KeyCode::Down => {
+                                popup_cursor = (popup_cursor + 1).min(completions.len() - 1);
+                                continue;
+                            }
+                            KeyCode::Tab => {
+                                apply_completion(&mut composer, &completions[popup_cursor].0);
+                                popup_cursor = 0;
+                                continue;
+                            }
+                            KeyCode::Enter if !ke.modifiers.contains(KeyModifiers::SHIFT) => {
+                                let picked = completions[popup_cursor].0.clone();
+                                if composer.text.starts_with('/') && composer.text.trim() != picked {
+                                    apply_completion(&mut composer, &picked);
+                                    popup_cursor = 0;
+                                    continue;
+                                }
+                                if composer.active_at_query().is_some() {
+                                    apply_completion(&mut composer, &picked);
+                                    popup_cursor = 0;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Vim normal-mode navigation if enabled
+                    if composer.vim_enabled && composer.vim_normal {
+                        match ke.code {
+                            KeyCode::Char('i') => composer.vim_normal = false,
+                            KeyCode::Char('a') => {
+                                composer.move_right();
+                                composer.vim_normal = false;
+                            }
+                            KeyCode::Char('h') => composer.move_left(),
+                            KeyCode::Char('l') => composer.move_right(),
+                            KeyCode::Char('0') => composer.cursor = 0,
+                            KeyCode::Char('$') => composer.cursor = composer.text.len(),
+                            KeyCode::Char('x') => {
+                                composer.move_right();
+                                composer.backspace();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // Standard composer editing
+                    match ke.code {
+                        KeyCode::Enter if ke.modifiers.contains(KeyModifiers::SHIFT) => {
+                            composer.insert_str("\n");
+                        }
+                        KeyCode::Enter => {
+                            let (raw_text, mut imgs) = composer.clear_and_take();
+                            let trimmed = raw_text.trim();
+                            if trimmed.is_empty() && imgs.is_empty() {
+                                continue;
+                            }
+                            if trimmed == "?" {
+                                blocks.push(LogBlock::Note {
+                                    text: render::shortcuts_card().into(),
+                                    warn: false,
+                                });
+                                follow_tail = true;
+                                continue;
+                            }
+
+                            // Handle !cmd / !!cmd local shell commands cleanly
+                            if let Some(rest) = trimmed.strip_prefix('!') {
+                                let (shared, cmd_line) = if let Some(c) = rest.strip_prefix('!') {
+                                    (false, c.trim())
+                                } else {
+                                    (true, rest.trim())
+                                };
+                                if !cmd_line.is_empty() {
+                                    blocks.push(LogBlock::ShellRun {
+                                        command: cmd_line.to_string(),
+                                        shared,
+                                        lines: Vec::new(),
+                                        exit_code: None,
+                                    });
+                                    let (ltx, lrx) = mpsc::unbounded_channel();
+                                    let (etx, erx) = tokio::sync::oneshot::channel();
+                                    let cdir = cwd.clone();
+                                    let cmd_owned = cmd_line.to_string();
+                                    let can = Arc::new(AtomicBool::new(false));
+                                    tokio::task::spawn_blocking(move || {
+                                        let code = inputs::run_shell_streamed(&cmd_owned, &cdir, ltx, can);
+                                        let _ = etx.send((cmd_owned, shared, code));
+                                    });
+                                    shell_rx = Some(lrx);
+                                    shell_exit_rx = Some(erx);
+                                    follow_tail = true;
+                                }
+                                continue;
+                            }
+
+                            // Handle /slash commands and custom usercommands
+                            if trimmed.starts_with('/') {
+                                let action = handle_slash_command(
+                                    trimmed,
+                                    &user_cmds,
+                                    &state,
+                                    &cwd,
+                                    &last_reply,
+                                    &code_snippets_cache,
+                                    &mut expanded,
+                                    &mut theme_mode,
+                                    &mut thinking_mode,
+                                    &mut pal,
+                                    &mut guard,
+                                    &mut composer,
+                                    &cmd_tx,
+                                    &mut blocks,
+                                    &mut modal,
+                                )
+                                .await;
+                                follow_tail = true;
+                                match action {
+                                    SlashOutcome::Quit => break 'main,
+                                    SlashOutcome::Handled => continue,
+                                    SlashOutcome::PromptUserCmd(expanded_prompt) => {
+                                        history.append(trimmed);
+                                        submit_user_message(
+                                            expanded_prompt,
+                                            Vec::new(),
+                                            busy,
+                                            &mut busy_since,
+                                            &mut activity_label,
+                                            &mut blocks,
+                                            &inbox,
+                                            &steer_tx,
+                                            &mut queued_preview,
+                                            &cmd_tx,
+                                            &mut busy,
+                                            state.fresh,
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            // Normal user message (with automatic image extraction from paths)
+                            let (cleaned_txt, found_imgs, img_notes) =
+                                inputs::find_images(&raw_text, &cwd, state.cfg.image_max_bytes);
+                            for n in img_notes {
+                                blocks.push(LogBlock::Note { text: n, warn: true });
+                            }
+                            imgs.extend(found_imgs);
+                            history.append(&raw_text);
+                            follow_tail = true;
+                            submit_user_message(
+                                cleaned_txt,
+                                imgs,
+                                busy,
+                                &mut busy_since,
+                                &mut activity_label,
+                                &mut blocks,
+                                &inbox,
+                                &steer_tx,
+                                &mut queued_preview,
+                                &cmd_tx,
+                                &mut busy,
+                                state.fresh,
+                            );
+                        }
+                        KeyCode::Backspace => composer.backspace(),
+                        KeyCode::Left => composer.move_left(),
+                        KeyCode::Right => composer.move_right(),
+                        KeyCode::Home => composer.cursor = 0,
+                        KeyCode::End => composer.cursor = composer.text.len(),
+                        KeyCode::Up => {
+                            if !composer.move_line_up() {
+                                let entries = history.ordered();
+                                if !entries.is_empty() {
+                                    let idx = match composer.history_idx {
+                                        None => {
+                                            composer.draft_saved = composer.text.clone();
+                                            0
+                                        }
+                                        Some(i) => (i + 1).min(entries.len() - 1),
+                                    };
+                                    composer.history_idx = Some(idx);
+                                    composer.text = entries[idx].text.clone();
+                                    composer.cursor = composer.text.len();
+                                }
+                            }
+                        }
+                        KeyCode::Down => {
+                            if !composer.move_line_down() {
+                                let entries = history.ordered();
+                                if let Some(idx) = composer.history_idx {
+                                    if idx == 0 {
+                                        composer.history_idx = None;
+                                        composer.text = std::mem::take(&mut composer.draft_saved);
+                                        composer.cursor = composer.text.len();
+                                    } else {
+                                        composer.history_idx = Some(idx - 1);
+                                        composer.text = entries[idx - 1].text.clone();
+                                        composer.cursor = composer.text.len();
+                                    }
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) if !ke.modifiers.contains(KeyModifiers::CONTROL) => {
+                            let mut buf = [0u8; 4];
+                            composer.insert_str(c.encode_utf8(&mut buf));
+                            popup_cursor = 0;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    guard.final_scrollback = rendered_lines_cache;
+    drop(guard);
+    println!(
+        "\nSession saved · `freehand -c` resumes here (or `--resume {}`)",
+        state.session_id
+    );
+    Ok(0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_user_message(
+    text: String,
+    images: Vec<(String, Vec<u8>)>,
+    was_busy: bool,
+    busy_since: &mut Instant,
+    activity_label: &mut String,
+    blocks: &mut Vec<LogBlock>,
+    inbox: &QueuedInbox,
+    steer_tx: &Arc<Mutex<Vec<String>>>,
+    queued_preview: &mut Vec<String>,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    busy: &mut bool,
+    fresh: bool,
+) {
+    if was_busy {
+        queued_preview.push(text.clone());
+        if images.is_empty() && !text.trim().is_empty() {
+            steer_tx.lock().unwrap().push(text.clone());
+        }
+        inbox.lock().unwrap().push_back((text, images));
+        return;
+    }
+    blocks.push(LogBlock::User {
+        text: text.clone(),
+        images: images.len(),
+    });
+    *busy = true;
+    *busy_since = Instant::now();
+    *activity_label = "Thinking".into();
+    let _ = cmd_tx.send(WorkerCmd::RunTurn {
+        text,
+        images,
+        pre_turn_context: fresh,
+    });
+}
+
+fn current_completions(
+    comp: &Composer,
+    user_cmds: &[usercommands::UserCommand],
+    file_index: &mut inputs::FileIndex,
+) -> Vec<(String, String)> {
+    if comp.text.starts_with('/') && !comp.text.contains('\n') && !comp.text.contains(' ') {
+        let q = comp.text.to_ascii_lowercase();
+        let mut out: Vec<(String, String)> = BUILTIN_COMMANDS
+            .iter()
+            .filter(|(c, _)| c.starts_with(&q))
+            .map(|(c, d)| ((*c).to_string(), (*d).to_string()))
+            .collect();
+        for uc in user_cmds {
+            let full = format!("/{}", uc.name);
+            if full.to_ascii_lowercase().starts_with(&q) {
+                out.push((full, uc.description.clone()));
+            }
+        }
+        return out;
+    }
+    if let Some((_, q)) = comp.active_at_query() {
+        return file_index
+            .search(&q, 12)
+            .into_iter()
+            .map(|rel| (format!("@{rel}"), String::new()))
+            .collect();
+    }
+    Vec::new()
+}
+
+fn apply_completion(comp: &mut Composer, choice: &str) {
+    if comp.text.starts_with('/') && choice.starts_with('/') {
+        comp.text = choice.to_string();
+        comp.cursor = comp.text.len();
+        return;
+    }
+    if let Some((at_pos, _)) = comp.active_at_query() {
+        comp.text.replace_range(at_pos..comp.cursor, &format!("{choice} "));
+        comp.cursor = at_pos + choice.len() + 1;
+    }
+}
+
+enum SlashOutcome {
+    Handled,
+    Quit,
+    PromptUserCmd(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_slash_command(
+    input: &str,
+    user_cmds: &[usercommands::UserCommand],
+    state: &SharedAgentState,
+    cwd: &Path,
+    last_reply: &str,
+    code_snippets: &[String],
+    expanded: &mut bool,
+    theme_mode: &mut String,
+    thinking_mode: &mut String,
+    pal: &mut Palette,
+    guard: &mut ScreenGuard,
+    composer: &mut Composer,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    blocks: &mut Vec<LogBlock>,
+    modal: &mut Option<ActiveModal>,
+) -> SlashOutcome {
+    let mut parts = input.splitn(2, ' ');
+    let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+    let arg = parts.next().unwrap_or("").trim();
+
+    match cmd.as_str() {
+        "/quit" | "/exit" | "/q" => return SlashOutcome::Quit,
+        "/help" => {
+            let mut txt = String::from("Slash commands:\n");
+            for (c, d) in BUILTIN_COMMANDS {
+                txt.push_str(&format!("  {c:<14} {d}\n"));
+            }
+            if !user_cmds.is_empty() {
+                txt.push_str("\nCustom commands:\n");
+                for uc in user_cmds {
+                    txt.push_str(&format!("  /{:<13} {}\n", uc.name, uc.description));
+                }
+            }
+            txt.push('\n');
+            txt.push_str(render::shortcuts_card());
+            blocks.push(LogBlock::Note { text: txt, warn: false });
+        }
+        "/vim" => {
+            composer.vim_enabled = !composer.vim_enabled;
+            composer.vim_normal = false;
+            blocks.push(LogBlock::Note {
+                text: format!("Vi composer mode {}.", if composer.vim_enabled { "ON" } else { "OFF" }),
+                warn: false,
+            });
+        }
+        "/mouse" => {
+            let on = !guard.mouse;
+            guard.set_mouse(on);
+            blocks.push(LogBlock::Note {
+                text: format!(
+                    "Mouse mode {} ({}).",
+                    if on { "ON" } else { "OFF" },
+                    if on { "wheel scroll & drag-copy active" } else { "native terminal text selection" }
+                ),
+                warn: false,
+            });
+        }
+        "/expand" => {
+            *expanded = !*expanded;
+        }
+        "/theme" => {
+            if arg.is_empty() {
+                *modal = Some(ActiveModal::Select {
+                    title: "Choose color theme".into(),
+                    subtitle: format!("Current: {theme_mode}"),
+                    options: vec![
+                        SelectOption { label: "auto".into(), hint: "match terminal background (OSC 11 / COLORFGBG)".into(), value: "auto".into() },
+                        SelectOption { label: "dark".into(), hint: "dark palette".into(), value: "dark".into() },
+                        SelectOption { label: "light".into(), hint: "light palette".into(), value: "light".into() },
+                    ],
+                    cursor: match theme_mode.as_str() { "dark" => 1, "light" => 2, _ => 0 },
+                    kind: ModalKind::Theme,
+                });
+            } else {
+                *theme_mode = arg.to_ascii_lowercase();
+                *pal = style::palette_for(theme_mode);
+                let _ = session::save_setting("theme", json!(theme_mode));
+                blocks.push(LogBlock::Note { text: format!("Theme set to {theme_mode}."), warn: false });
+            }
+        }
+        "/thinking" => {
+            if arg.is_empty() {
+                *modal = Some(ActiveModal::Select {
+                    title: "Reasoning display".into(),
+                    subtitle: format!("Current: {thinking_mode}"),
+                    options: vec![
+                        SelectOption { label: "titles".into(), hint: "one-line italic headings (Ctrl+O expands)".into(), value: "titles".into() },
+                        SelectOption { label: "full".into(), hint: "stream full reasoning summaries".into(), value: "full".into() },
+                        SelectOption { label: "off".into(), hint: "hide reasoning output".into(), value: "off".into() },
+                    ],
+                    cursor: match thinking_mode.as_str() { "full" => 1, "off" => 2, _ => 0 },
+                    kind: ModalKind::Thinking,
+                });
+            } else {
+                *thinking_mode = arg.to_ascii_lowercase();
+                let _ = session::save_setting("thinking_display", json!(thinking_mode));
+                blocks.push(LogBlock::Note { text: format!("Thinking display: {thinking_mode}"), warn: false });
+            }
+        }
+        "/model" => {
+            if arg.is_empty() {
+                *modal = Some(build_model_modal(state));
+            } else {
+                let mut target_model = arg.to_string();
+                let mut target_prov = state.cfg.provider.clone();
+                let mut target_base = state.cfg.api_base.clone();
+                let mut target_key_env = state.cfg.api_key_env.clone();
+                let mut target_auth = state.cfg.auth.clone();
+                if let Some(p) = session::find_service(arg) {
+                    target_model = p.default_model.to_string();
+                    target_prov = p.provider.to_string();
+                    target_base = p.api_base.to_string();
+                    target_key_env = (!p.api_key_env.is_empty()).then(|| p.api_key_env.to_string());
+                    target_auth = p.auth_mode.to_string();
+                } else if let Some(gw) = &state.cfg.gateway {
+                    if let Some((gp, gb, gkey)) = session::gateway_route(&target_model, gw) {
+                        target_prov = gp;
+                        target_base = gb;
+                        if gkey.is_some() {
+                            target_key_env = gkey;
+                        }
+                    }
+                }
+                let chg = session::model_changes(&target_model, &target_base, &state.cfg.reasoning_effort);
+                let _ = cmd_tx.send(WorkerCmd::SwitchModel {
+                    model: target_model.clone(),
+                    api_base: target_base,
+                    provider: target_prov,
+                    api_key_env: target_key_env,
+                    auth: target_auth,
+                    effort: chg.fitted_effort.clone(),
+                    context_window: chg.context_window,
+                });
+                blocks.push(LogBlock::Note {
+                    text: format!("Model switched to {target_model} (effort: {}).", chg.fitted_effort),
+                    warn: false,
+                });
+            }
+        }
+        "/effort" => {
+            if arg.is_empty() {
+                let effs = catalog::efforts_for(&state.cfg.api_base, &state.cfg.model);
+                if effs.is_empty() {
+                    blocks.push(LogBlock::Note {
+                        text: format!("Model {} does not expose configurable effort tiers.", state.cfg.model),
+                        warn: false,
+                    });
+                } else {
+                    let cur = effs.iter().position(|e| e == &state.cfg.reasoning_effort).unwrap_or(0);
+                    *modal = Some(ActiveModal::Select {
+                        title: format!("Reasoning effort for {}", state.cfg.model),
+                        subtitle: format!("Current: {}", state.cfg.reasoning_effort),
+                        options: effs
+                            .into_iter()
+                            .map(|e| SelectOption { label: e.clone(), hint: String::new(), value: e })
+                            .collect(),
+                        cursor: cur,
+                        kind: ModalKind::Effort,
+                    });
+                }
+            } else {
+                let _ = cmd_tx.send(WorkerCmd::SetEffort(arg.to_ascii_lowercase()));
+                blocks.push(LogBlock::Note { text: format!("Reasoning effort set to {arg}."), warn: false });
+            }
+        }
+        "/diff" => {
+            let snaps = Snapshots::new(&state.dir, cwd);
+            if let Some(msg) = snaps.disabled {
+                blocks.push(LogBlock::Note { text: msg, warn: true });
+            } else {
+                let entries = snaps.entries();
+                let target = if arg == "all" {
+                    entries.first()
+                } else {
+                    entries.last()
+                };
+                if let Some(e) = target {
+                    match snaps.diff(&e.commit, 100_000) {
+                        Ok(patch) if patch.trim().is_empty() => {
+                            blocks.push(LogBlock::Note { text: "No file changes detected.".into(), warn: false });
+                        }
+                        Ok(patch) => blocks.push(LogBlock::Diff {
+                            title: if arg == "all" { "Session changes".into() } else { format!("Changes since `{}`", e.label) },
+                            patch,
+                        }),
+                        Err(e) => blocks.push(LogBlock::Error { text: e.to_string() }),
+                    }
+                } else {
+                    blocks.push(LogBlock::Note { text: "No snapshots recorded yet in this session.".into(), warn: false });
+                }
+            }
+        }
+        "/undo" => {
+            let _ = cmd_tx.send(WorkerCmd::Undo { force: arg == "--force" || arg == "force" });
+        }
+        "/rewind" => {
+            *modal = Some(build_rewind_modal(&state.dir, cwd));
+        }
+        "/copy" => {
+            let target: Option<String> = if arg == "code" {
+                code_snippets.last().cloned()
+            } else if let Ok(n) = arg.parse::<usize>() {
+                if n > 0 {
+                    code_snippets.get(code_snippets.len().saturating_sub(n)).cloned()
+                } else {
+                    None
+                }
+            } else if !last_reply.trim().is_empty() {
+                Some(last_reply.to_string())
+            } else {
+                None
+            };
+            match target {
+                Some(txt) => match clipboard::copy_text(&txt) {
+                    Ok(()) => blocks.push(LogBlock::Note {
+                        text: format!("Copied {} chars to Windows clipboard.", txt.len()),
+                        warn: false,
+                    }),
+                    Err(e) => blocks.push(LogBlock::Error { text: format!("Clipboard error: {e}") }),
+                },
+                None => blocks.push(LogBlock::Note { text: "Nothing to copy yet.".into(), warn: false }),
+            }
+        }
+        "/fork" => {
+            let _ = cmd_tx.send(WorkerCmd::ForkSession);
+        }
+        "/new" => {
+            let _ = cmd_tx.send(WorkerCmd::NewSession);
+        }
+        "/rename" => {
+            if arg.is_empty() {
+                blocks.push(LogBlock::Note { text: "Usage: /rename <new title>".into(), warn: false });
+            } else {
+                let _ = cmd_tx.send(WorkerCmd::SaveTitle(arg.to_string()));
+            }
+        }
+        "/context" => {
+            let tpath = state.dir.join("transcript.json");
+            let _ = terminal::disable_raw_mode();
+            let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
+            open_in_editor(&tpath);
+            let _ = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste);
+            let _ = terminal::enable_raw_mode();
+            if guard.mouse {
+                let _ = execute!(io::stdout(), EnableMouseCapture);
+            }
+            let _ = cmd_tx.send(WorkerCmd::SyncEdits);
+            blocks.push(LogBlock::Note {
+                text: format!("Closed editor for {}. Syncing any edits…", tpath.display()),
+                warn: false,
+            });
+        }
+        "/export" => {
+            let is_md = arg.eq_ignore_ascii_case("md") || arg.ends_with(".md");
+            let info = session::info(&state.dir);
+            let title = if info.title.is_empty() { &state.session_id } else { &info.title };
+            let default_name = format!(
+                "freehand-{}.{}",
+                state.session_id,
+                if is_md { "md" } else { "html" }
+            );
+            let dest = if !arg.is_empty() && !arg.eq_ignore_ascii_case("html") && !arg.eq_ignore_ascii_case("md") {
+                cwd.join(arg)
+            } else {
+                cwd.join(default_name)
+            };
+            let body = if is_md {
+                session::export_markdown(&state.dir)
+            } else {
+                export::export_html(&state.dir, title)
+            };
+            match fs::write(&dest, body) {
+                Ok(()) => blocks.push(LogBlock::Note {
+                    text: format!("Exported session to {}", dest.display()),
+                    warn: false,
+                }),
+                Err(e) => blocks.push(LogBlock::Error { text: format!("Export failed: {e}") }),
+            }
+        }
+        "/status" | "/usage" => {
+            let msg = format!(
+                "Session:   {}\nModel:     {} ({}, effort={})\nContext:   {} / {}\nTokens:    in {} (cached {}) · out {}\nCost:      ${:.4} ({} model call(s))",
+                state.session_id,
+                state.cfg.model,
+                providers::format_name(&state.cfg.provider),
+                state.cfg.reasoning_effort,
+                meter::format_tokens(state.meta.last_context_tokens),
+                state.cfg.context_window.map(meter::format_tokens).unwrap_or_else(|| "?".into()),
+                state.meta.input_tokens,
+                state.meta.cached_tokens,
+                state.meta.output_tokens,
+                state.meta.cost_usd,
+                state.meta.model_calls,
+            );
+            blocks.push(LogBlock::Note { text: msg, warn: false });
+        }
+        "/skills" => {
+            let trusted = session::trust(cwd) == Some(true);
+            let list = session::skills(cwd, trusted);
+            if list.is_empty() {
+                blocks.push(LogBlock::Note { text: "No skills discovered.".into(), warn: false });
+            } else {
+                let mut msg = String::from("Available skills:\n");
+                for s in list {
+                    msg.push_str(&format!("  {:<22} {}\n", s.name, s.description));
+                }
+                blocks.push(LogBlock::Note { text: msg, warn: false });
+            }
+        }
+        "/mcp" => {
+            let srvs = mcp::servers();
+            if srvs.is_empty() {
+                blocks.push(LogBlock::Note { text: "No MCP servers configured. Use `freehand mcp add ...`.".into(), warn: false });
+            } else {
+                let mut msg = String::from("Configured MCP servers:\n");
+                for (n, s) in srvs {
+                    msg.push_str(&format!("  {n:<18} {}\n", s.describe()));
+                }
+                blocks.push(LogBlock::Note { text: msg, warn: false });
+            }
+        }
+        "/resume" => {
+            *modal = Some(build_resume_modal(cwd, false));
+        }
+        "/login" => {
+            let mut opts = vec![SelectOption {
+                label: "ChatGPT OAuth (browser PKCE)".into(),
+                hint: "OpenAI Responses subscription".into(),
+                value: "chatgpt".into(),
+            }];
+            for svc in session::services() {
+                if !svc.api_key_env.is_empty() {
+                    opts.push(SelectOption {
+                        label: svc.label.to_string(),
+                        hint: format!("{} ({})", svc.api_key_env, svc.default_model),
+                        value: svc.id.to_string(),
+                    });
+                }
+            }
+            *modal = Some(ActiveModal::Select {
+                title: "Sign in or save an API key".into(),
+                subtitle: "Stored safely in ~/.freehand/auth.json".into(),
+                options: opts,
+                cursor: 0,
+                kind: ModalKind::LoginService,
+            });
+        }
+        "/logout" => {
+            let store = Store::default();
+            let mut opts = Vec::new();
+            if store.has_login() {
+                opts.push(SelectOption {
+                    label: "ChatGPT OAuth login".into(),
+                    hint: "remove active browser login".into(),
+                    value: "chatgpt".into(),
+                });
+            }
+            for k in store.api_keys().into_keys() {
+                opts.push(SelectOption {
+                    label: k.clone(),
+                    hint: "saved API key".into(),
+                    value: k,
+                });
+            }
+            if opts.is_empty() {
+                blocks.push(LogBlock::Note { text: "No saved logins or API keys found.".into(), warn: false });
+            } else {
+                *modal = Some(ActiveModal::Select {
+                    title: "Remove saved credentials".into(),
+                    subtitle: "".into(),
+                    options: opts,
+                    cursor: 0,
+                    kind: ModalKind::LogoutService,
+                });
+            }
+        }
+        other => {
+            let taken: Vec<&str> = BUILTIN_COMMANDS.iter().map(|(c, _)| *c).collect();
+            let trusted = state.cfg.project_instructions == Some(true);
+            if let Some(prompt) = usercommands::expand(cwd, input, trusted, &taken) {
+                return SlashOutcome::PromptUserCmd(prompt);
+            }
+            let suggestion = closest_command(other, user_cmds);
+            let mut msg = format!("Unknown command `{other}`.");
+            if let Some(s) = suggestion {
+                msg.push_str(&format!(" Did you mean `{s}`?"));
+            }
+            blocks.push(LogBlock::Error { text: msg });
+        }
+    }
+    SlashOutcome::Handled
+}
+
+fn closest_command(typed: &str, user_cmds: &[usercommands::UserCommand]) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    let all = BUILTIN_COMMANDS
+        .iter()
+        .map(|(c, _)| (*c).to_string())
+        .chain(user_cmds.iter().map(|u| format!("/{}", u.name)));
+    for c in all {
+        let d = levenshtein(typed, &c);
+        if d <= 3 && best.as_ref().is_none_or(|(bd, _)| d < *bd) {
+            best = Some((d, c));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let av: Vec<char> = a.chars().collect();
+    let bv: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bv.len()).collect();
+    let mut cur = vec![0usize; bv.len() + 1];
+    for (i, &ac) in av.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &bc) in bv.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            cur[j + 1] = (cur[j] + 1).min(prev[j + 1] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[bv.len()]
+}
+
+fn build_model_modal(state: &SharedAgentState) -> ActiveModal {
+    let mut opts = Vec::new();
+    let mut seen = HashSet::new();
+    let base_models = [
+        ("gpt-6-astra", "OpenAI Responses · default flagship"),
+        ("gpt-6.1-sol", "OpenAI Responses · balanced 500k"),
+        ("claude-opus-5-5", "Anthropic Messages · 1M"),
+        ("claude-sonnet-5-5", "Anthropic Messages · fast 1M"),
+        ("gemini-4-neon", "Google Gemini · 1M"),
+        ("deepseek-v4-pro", "DeepSeek · reasoning 1M"),
+        ("grok-4.7", "xAI · 500k"),
+    ];
+    for (m, desc) in base_models {
+        seen.insert(m.to_string());
+        opts.push(SelectOption {
+            label: m.to_string(),
+            hint: desc.to_string(),
+            value: m.to_string(),
+        });
+    }
+    for svc in session::services() {
+        if seen.insert(svc.default_model.to_string()) {
+            opts.push(SelectOption {
+                label: svc.default_model.to_string(),
+                hint: svc.label.to_string(),
+                value: format!("{}|{}", svc.id, svc.default_model),
+            });
+        }
+    }
+    let cur = opts.iter().position(|o| o.label == state.cfg.model).unwrap_or(0);
+    ActiveModal::Select {
+        title: "Select model".into(),
+        subtitle: format!("Current: {} ({})", state.cfg.model, state.cfg.reasoning_effort),
+        options: opts,
+        cursor: cur,
+        kind: ModalKind::Model,
+    }
+}
+
+fn build_rewind_modal(session_dir: &Path, cwd: &Path) -> ActiveModal {
+    let snaps = Snapshots::new(session_dir, cwd);
+    let entries = snaps.entries();
+    let mut opts: Vec<SelectOption> = entries
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(idx, e)| SelectOption {
+            label: format!("Turn {}: {}", idx + 1, style::clip(&e.label, 48)),
+            hint: format!("restore before turn {}", idx + 1),
+            value: idx.to_string(),
+        })
+        .collect();
+    if opts.is_empty() {
+        opts.push(SelectOption {
+            label: "No snapshots available".into(),
+            hint: "".into(),
+            value: "".into(),
+        });
+    }
+    ActiveModal::Select {
+        title: "Rewind session & workspace files".into(),
+        subtitle: "Enter restores files & truncates transcript · Esc cancels".into(),
+        options: opts,
+        cursor: 0,
+        kind: ModalKind::Rewind,
+    }
+}
+
+fn build_resume_modal(cwd: &Path, show_all: bool) -> ActiveModal {
+    let list = if show_all {
+        session::all_sessions()
+    } else {
+        session::for_cwd(cwd)
+    };
+    let opts: Vec<SelectOption> = list
+        .into_iter()
+        .take(30)
+        .map(|s| {
+            let pin = if s.pinned { "★ " } else { "" };
+            let title = if s.title.is_empty() { "(untitled)" } else { &s.title };
+            SelectOption {
+                label: format!("{pin}{}", style::clip(title, 44)),
+                hint: format!("{} · {}", s.model, s.id),
+                value: s.id,
+            }
+        })
+        .collect();
+    ActiveModal::Select {
+        title: if show_all { "Resume session (all projects)".into() } else { "Resume session (this folder)".into() },
+        subtitle: "Ctrl+A toggle all folders · Ctrl+D trash selected · Enter resume".into(),
+        options: opts,
+        cursor: 0,
+        kind: ModalKind::Resume { show_all },
+    }
+}
+
+fn render_modal(modal: &ActiveModal, cols: usize, pal: &Palette) -> Vec<String> {
+    let mut out = Vec::new();
+    let w = cols.saturating_sub(6).max(20);
+    out.push(format!("  {}{}{}", style::fg(pal.accent), "─".repeat(w), style::reset()));
+    match modal {
+        ActiveModal::Select {
+            title,
+            subtitle,
+            options,
+            cursor,
+            ..
+        } => {
+            out.push(format!("  {}\x1b[1m{}\x1b[0m{}", style::fg(pal.text), style::clip(title, w), style::reset()));
+            if !subtitle.is_empty() {
+                out.push(format!("  {}{}{}", style::fg(pal.muted), style::clip(subtitle, w), style::reset()));
+            }
+            let max_show = 8usize.min(options.len().max(1));
+            let win_start = cursor.saturating_sub(max_show / 2).min(options.len().saturating_sub(max_show));
+            for (idx, opt) in options.iter().enumerate().skip(win_start).take(max_show) {
+                let sel = idx == *cursor;
+                let line = if opt.hint.is_empty() {
+                    opt.label.clone()
+                } else {
+                    format!("{:<30}  {}", opt.label, opt.hint)
+                };
+                if sel {
+                    let cs = style::clip(&line, w.saturating_sub(2));
+                    let pad = " ".repeat(w.saturating_sub(style::str_width(&cs) + 2));
+                    out.push(format!("  {}{}› {cs}{pad}{}", style::bg(pal.surface), style::fg(pal.accent), style::reset()));
+                } else {
+                    out.push(format!("    {}{}{}", style::fg(pal.muted), style::clip(&line, w.saturating_sub(2)), style::reset()));
+                }
+            }
+        }
+        ActiveModal::SecretInput { title, env_name, buf, .. } => {
+            let masked = "*".repeat(buf.len().min(32));
+            out.push(format!("  {}\x1b[1m{title}\x1b[0m{}", style::fg(pal.text), style::reset()));
+            out.push(format!("  {}Key ({env_name}): {masked}█  (Enter save · Esc cancel){}", style::fg(pal.accent), style::reset()));
+        }
+        ActiveModal::ReverseHistory { query, matches, cursor } => {
+            out.push(format!(
+                "  {}Ctrl+R history search: {}{query}{}  ({} match(es)){}",
+                style::fg(pal.accent),
+                style::fg(pal.text),
+                style::reset(),
+                matches.len(),
+                style::reset()
+            ));
+            let win_start = cursor.saturating_sub(2);
+            for (idx, m) in matches.iter().enumerate().skip(win_start).take(5) {
+                let sel = idx == *cursor;
+                let one_line = m.replace('\n', " ⏎ ");
+                if sel {
+                    out.push(format!("  {}{}› {}{}", style::bg(pal.surface), style::fg(pal.accent), style::clip(&one_line, w - 2), style::reset()));
+                } else {
+                    out.push(format!("    {}{}{}", style::fg(pal.muted), style::clip(&one_line, w - 2), style::reset()));
+                }
+            }
+        }
+    }
+    out
+}
+
+enum ModalAction {
+    Keep(ActiveModal),
+    Close,
+    InsertComposer(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_modal_key(
+    modal: ActiveModal,
+    ke: KeyEvent,
+    theme_mode: &mut String,
+    thinking_mode: &mut String,
+    pal: &mut Palette,
+    state: &SharedAgentState,
+    cwd: &Path,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    blocks: &mut Vec<LogBlock>,
+) -> ModalAction {
+    match modal {
+        ActiveModal::SecretInput {
+            title,
+            env_name,
+            preset_id,
+            mut buf,
+        } => match ke.code {
+            KeyCode::Esc => ModalAction::Close,
+            KeyCode::Backspace => {
+                buf.pop();
+                ModalAction::Keep(ActiveModal::SecretInput { title, env_name, preset_id, buf })
+            }
+            KeyCode::Enter => {
+                let val = buf.trim().to_string();
+                if !val.is_empty() {
+                    let store = Store::default();
+                    if store.set_api_key(&env_name, Some(&val)).is_ok() {
+                        blocks.push(LogBlock::Note {
+                            text: format!("Saved {env_name} in {}.", store.path.display()),
+                            warn: false,
+                        });
+                        if let Some(preset) = session::find_service(&preset_id) {
+                            let chg = session::model_changes(preset.default_model, preset.api_base, &state.cfg.reasoning_effort);
+                            let _ = cmd_tx.send(WorkerCmd::SwitchModel {
+                                model: preset.default_model.to_string(),
+                                api_base: preset.api_base.to_string(),
+                                provider: preset.provider.to_string(),
+                                api_key_env: Some(env_name),
+                                auth: preset.auth_mode.to_string(),
+                                effort: chg.fitted_effort,
+                                context_window: chg.context_window,
+                            });
+                        }
+                    }
+                }
+                ModalAction::Close
+            }
+            KeyCode::Char(c) if !ke.modifiers.contains(KeyModifiers::CONTROL) => {
+                buf.push(c);
+                ModalAction::Keep(ActiveModal::SecretInput { title, env_name, preset_id, buf })
+            }
+            _ => ModalAction::Keep(ActiveModal::SecretInput { title, env_name, preset_id, buf }),
+        },
+        ActiveModal::ReverseHistory {
+            mut query,
+            mut matches,
+            mut cursor,
+        } => match ke.code {
+            KeyCode::Esc => ModalAction::Close,
+            KeyCode::Up => {
+                cursor = cursor.saturating_sub(1);
+                ModalAction::Keep(ActiveModal::ReverseHistory { query, matches, cursor })
+            }
+            KeyCode::Down if !matches.is_empty() => {
+                cursor = (cursor + 1).min(matches.len() - 1);
+                ModalAction::Keep(ActiveModal::ReverseHistory { query, matches, cursor })
+            }
+            KeyCode::Enter => {
+                if let Some(pick) = matches.get(cursor).cloned() {
+                    ModalAction::InsertComposer(pick)
+                } else {
+                    ModalAction::Close
+                }
+            }
+            KeyCode::Backspace | KeyCode::Char(_) => {
+                if matches!(ke.code, KeyCode::Backspace) {
+                    query.pop();
+                } else if let KeyCode::Char(c) = ke.code {
+                    if !ke.modifiers.contains(KeyModifiers::CONTROL) {
+                        query.push(c);
+                    }
+                }
+                let qlow = query.to_ascii_lowercase();
+                let all = inputs::ProjectHistory::load(cwd).ordered();
+                matches = all
+                    .into_iter()
+                    .filter(|e| qlow.is_empty() || e.text.to_ascii_lowercase().contains(&qlow))
+                    .map(|e| e.text)
+                    .collect();
+                cursor = 0;
+                ModalAction::Keep(ActiveModal::ReverseHistory { query, matches, cursor })
+            }
+            _ => ModalAction::Keep(ActiveModal::ReverseHistory { query, matches, cursor }),
+        },
+        ActiveModal::Select {
+            title,
+            subtitle,
+            options,
+            mut cursor,
+            kind,
+        } => {
+            if ke.modifiers.contains(KeyModifiers::CONTROL) {
+                if let ModalKind::Resume { show_all } = kind {
+                    if matches!(ke.code, KeyCode::Char('a') | KeyCode::Char('A')) {
+                        return ModalAction::Keep(build_resume_modal(cwd, !show_all));
+                    }
+                    if matches!(ke.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+                        if let Some(opt) = options.get(cursor) {
+                            if let Some(sdir) = session::resolve_session(&opt.value) {
+                                let _ = session::trash(&sdir);
+                                blocks.push(LogBlock::Note {
+                                    text: format!("Moved session {} to trash.", opt.value),
+                                    warn: false,
+                                });
+                            }
+                        }
+                        return ModalAction::Keep(build_resume_modal(cwd, show_all));
+                    }
+                }
+            }
+            match ke.code {
+                KeyCode::Esc => ModalAction::Close,
+                KeyCode::Up => {
+                    cursor = cursor.saturating_sub(1);
+                    ModalAction::Keep(ActiveModal::Select { title, subtitle, options, cursor, kind })
+                }
+                KeyCode::Down if !options.is_empty() => {
+                    cursor = (cursor + 1).min(options.len() - 1);
+                    ModalAction::Keep(ActiveModal::Select { title, subtitle, options, cursor, kind })
+                }
+                KeyCode::Enter => {
+                    let Some(chosen) = options.get(cursor).cloned() else {
+                        return ModalAction::Close;
+                    };
+                    match kind {
+                        ModalKind::Trust => {
+                            let _ = cmd_tx.send(WorkerCmd::SetTrust(chosen.value == "yes"));
+                        }
+                        ModalKind::Theme => {
+                            *theme_mode = chosen.value;
+                            *pal = style::palette_for(theme_mode);
+                            let _ = session::save_setting("theme", json!(theme_mode));
+                        }
+                        ModalKind::Thinking => {
+                            *thinking_mode = chosen.value;
+                            let _ = session::save_setting("thinking_display", json!(thinking_mode));
+                        }
+                        ModalKind::Effort => {
+                            let _ = cmd_tx.send(WorkerCmd::SetEffort(chosen.value.clone()));
+                            blocks.push(LogBlock::Note { text: format!("Reasoning effort: {}", chosen.value), warn: false });
+                        }
+                        ModalKind::Model => {
+                            let (prov_id, model_id) = if let Some((p, m)) = chosen.value.split_once('|') {
+                                (Some(p), m.to_string())
+                            } else {
+                                (None, chosen.value)
+                            };
+                            let preset = prov_id.and_then(session::find_service);
+                            let target_base = preset.map(|p| p.api_base.to_string()).unwrap_or_else(|| state.cfg.api_base.clone());
+                            let target_prov = preset.map(|p| p.provider.to_string()).unwrap_or_else(|| {
+                                let low = model_id.to_ascii_lowercase();
+                                if low.contains("claude-") {
+                                    "anthropic".into()
+                                } else if low.contains("gpt-") {
+                                    "openai-responses".into()
+                                } else {
+                                    "openai-chat".into()
+                                }
+                            });
+                            let target_key = preset.and_then(|p| (!p.api_key_env.is_empty()).then(|| p.api_key_env.to_string())).or_else(|| state.cfg.api_key_env.clone());
+                            let target_auth = preset.map(|p| p.auth_mode.to_string()).unwrap_or_else(|| state.cfg.auth.clone());
+                            let chg = session::model_changes(&model_id, &target_base, &state.cfg.reasoning_effort);
+                            let _ = cmd_tx.send(WorkerCmd::SwitchModel {
+                                model: model_id.clone(),
+                                api_base: target_base,
+                                provider: target_prov,
+                                api_key_env: target_key,
+                                auth: target_auth,
+                                effort: chg.fitted_effort.clone(),
+                                context_window: chg.context_window,
+                            });
+                            blocks.push(LogBlock::Note {
+                                text: format!("Switched to {model_id} (effort: {}).", chg.fitted_effort),
+                                warn: false,
+                            });
+                        }
+                        ModalKind::LoginService => {
+                            if chosen.value == "chatgpt" {
+                                let store = Store::default();
+                                match store
+                                    .login_chatgpt(false, |url| {
+                                        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+                                    })
+                                    .await
+                                {
+                                    Ok((acct, _)) => blocks.push(LogBlock::Note {
+                                        text: format!("Signed in with ChatGPT ({}).", acct["email"].as_str().unwrap_or("ok")),
+                                        warn: false,
+                                    }),
+                                    Err(e) => blocks.push(LogBlock::Error { text: e.to_string() }),
+                                }
+                            } else if let Some(preset) = session::find_service(&chosen.value) {
+                                return ModalAction::Keep(ActiveModal::SecretInput {
+                                    title: format!("Paste API key for {}", preset.label),
+                                    env_name: preset.api_key_env.to_string(),
+                                    preset_id: preset.id.to_string(),
+                                    buf: String::new(),
+                                });
+                            }
+                        }
+                        ModalKind::LogoutService => {
+                            let store = Store::default();
+                            if chosen.value == "chatgpt" {
+                                let _ = store.logout_chatgpt().await;
+                                blocks.push(LogBlock::Note { text: "Signed out of ChatGPT.".into(), warn: false });
+                            } else {
+                                let _ = store.set_api_key(&chosen.value, None);
+                                blocks.push(LogBlock::Note { text: format!("Removed key {}.", chosen.value), warn: false });
+                            }
+                        }
+                        ModalKind::Rewind => {
+                            if let Ok(idx) = chosen.value.parse::<usize>() {
+                                let _ = cmd_tx.send(WorkerCmd::RewindTo { turn_index: idx, force: false });
+                            }
+                        }
+                        ModalKind::ConflictUndo => {
+                            if chosen.value == "force" {
+                                let _ = cmd_tx.send(WorkerCmd::Undo { force: true });
+                            }
+                        }
+                        ModalKind::ConflictRewind { turn_index } => {
+                            if chosen.value == "force" {
+                                let _ = cmd_tx.send(WorkerCmd::RewindTo { turn_index, force: true });
+                            }
+                        }
+                        ModalKind::Resume { .. } => {
+                            if let Some(target_dir) = session::resolve_session(&chosen.value) {
+                                let _ = cmd_tx.send(WorkerCmd::OpenSession(target_dir.clone()));
+                                blocks.clear();
+                                let (cw_u, _) = terminal::size().unwrap_or((100, 32));
+                                blocks.push(LogBlock::Banner(brand::banner_lines(
+                                    cw_u as usize,
+                                    &state.cfg.model,
+                                    &state.cfg.reasoning_effort,
+                                    providers::format_name(&state.cfg.provider),
+                                    &cwd.to_string_lossy(),
+                                    &chosen.value,
+                                    pal,
+                                )));
+                                blocks.extend(render::replay_blocks(&export::timeline(&target_dir), 40));
+                            }
+                        }
+                    }
+                    ModalAction::Close
+                }
+                _ => ModalAction::Keep(ActiveModal::Select { title, subtitle, options, cursor, kind }),
+            }
+        }
+    }
+}
+
+fn open_in_editor(path: &Path) {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "notepad.exe".into());
+    let mut parts = editor.split_whitespace();
+    let Some(bin) = parts.next() else {
+        return;
+    };
+    let mut cmd = Command::new(bin);
+    for a in parts {
+        cmd.arg(a);
+    }
+    cmd.arg(path);
+    let _ = cmd.status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_handles_multiline_cursor_and_atomic_tokens() {
+        let mut c = Composer::new();
+        c.insert_str("line one\nline two");
+        assert!(c.move_line_up());
+        assert_eq!(&c.text[..c.cursor], "line one");
+        assert!(!c.move_line_up());
+        assert!(c.move_line_down());
+        assert_eq!(c.cursor, c.text.len());
+        assert!(!c.move_line_down());
+
+        // Atomic paste token (>4 lines) and atomic backspace
+        c.insert_paste("a\nb\nc\nd\ne");
+        assert!(c.text.contains("[Pasted text #1 +5 lines]"));
+        c.backspace();
+        assert_eq!(c.text, "line one\nline two");
+    }
+
+    #[test]
+    fn composer_image_token_and_completion_helpers_work() {
+        let mut c = Composer::new();
+        c.insert_str("check ");
+        c.attach_image("shot.png".into(), vec![1, 2, 3]);
+        c.insert_str("@src/ma");
+        let (pos, q) = c.active_at_query().unwrap();
+        assert_eq!(q, "src/ma");
+        assert!(pos > 0);
+        apply_completion(&mut c, "@src/main.rs");
+        let (expanded, imgs) = c.clear_and_take();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].0, "shot.png");
+        assert!(expanded.contains("@src/main.rs"));
+        assert!(!expanded.contains("[Image #1]"));
+
+        assert_eq!(closest_command("/modl", &[]), Some("/model".into()));
+    }
+}

@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 460" width="980" height="460" role="img" aria-label="Freehand Paper Mechanisms Mapped to Native Windows Rust Implementation">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f1117"/>
+      <stop offset="100%" stop-color="#171b26"/>
+    </linearGradient>
+    <linearGradient id="sunsetGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff8a2a"/>
+      <stop offset="50%" stop-color="#f66c80"/>
+      <stop offset="100%" stop-color="#7c9eff"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="980" height="460" rx="16" fill="url(#bgGrad)" stroke="#2b3142" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" fill="#f3f5fa" font-family="Segoe UI, system-ui, sans-serif" font-size="19" font-weight="700">Freehand Paper (arXiv:2612.02442) -> Native Windows Rust Architecture</text>
+  <text x="36" y="65" fill="#9da7bc" font-family="Segoe UI, system-ui, sans-serif" font-size="12.5">Zero-heuristic Bitter Lesson design ported from POSIX/Python directly to Win32 primitives (v0.1.5 · Dec 2026)</text>
+  <rect x="36" y="78" width="908" height="2" fill="url(#sunsetGrad)" rx="1"/>
+
+  <!-- Column Headers -->
+  <text x="48" y="106" fill="#ff9d5c" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="0.08em">PAPER PILLAR (UPSTREAM CORE)</text>
+  <text x="518" y="106" fill="#7c9eff" font-family="Segoe UI, system-ui, sans-serif" font-size="12" font-weight="700" letter-spacing="0.08em">NATIVE WINDOWS RUST IMPLEMENTATION (WIN32 + RUST)</text>
+
+  <!-- Row 1: Single bash tool -->
+  <rect x="36" y="120" width="410" height="68" rx="10" fill="#1b202d" stroke="#30384c"/>
+  <text x="54" y="146" fill="#ffffff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600">1. Single Shell Tool (bash only)</text>
+  <text x="54" y="168" fill="#a8b3c8" font-family="Cascadia Code, Consolas, monospace" font-size="11.5">1 tool schema · no rigid workflows · no approval prompt</text>
+
+  <path d="M454 154 L496 154" stroke="#ff9d5c" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="494,149 504,154 494,159" fill="#7c9eff"/>
+
+  <rect x="512" y="120" width="432" height="68" rx="10" fill="#182032" stroke="#3a528a"/>
+  <text x="530" y="146" fill="#d9e4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600">Win32 Job Objects + Native Shell Resolution</text>
+  <text x="530" y="168" fill="#9fb5e0" font-family="Cascadia Code, Consolas, monospace" font-size="11">KILL_ON_JOB_CLOSE · Git Bash / pwsh / cmd · ConPTY</text>
+
+  <!-- Row 2: ~200-word Prompt -->
+  <rect x="36" y="202" width="410" height="68" rx="10" fill="#1b202d" stroke="#30384c"/>
+  <text x="54" y="228" fill="#ffffff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600">2. Brief ~200-Word Prompt &amp; XML Context</text>
+  <text x="54" y="250" fill="#a8b3c8" font-family="Cascadia Code, Consolas, monospace" font-size="11.5">prompt.md · INTERACTIVE_NOTE · &lt;context&gt; block</text>
+
+  <path d="M454 236 L496 236" stroke="#ff9d5c" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="494,231 504,236 494,241" fill="#7c9eff"/>
+
+  <rect x="512" y="202" width="432" height="68" rx="10" fill="#182032" stroke="#3a528a"/>
+  <text x="530" y="228" fill="#d9e4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600">Embedded Prompt + Trusted Discovery</text>
+  <text x="530" y="250" fill="#9fb5e0" font-family="Cascadia Code, Consolas, monospace" font-size="11">assets/prompt.md · AGENTS.md · SKILL.md · &lt;mcp&gt;</text>
+
+  <!-- Row 3: Self-managed transcript -->
+  <rect x="36" y="284" width="410" height="68" rx="10" fill="#1b202d" stroke="#30384c"/>
+  <text x="54" y="310" fill="#ffffff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600">3. Self-Managed Context (transcript.json)</text>
+  <text x="54" y="332" fill="#a8b3c8" font-family="Cascadia Code, Consolas, monospace" font-size="11.5">Model prunes memory directly · rollback on 400/422</text>
+
+  <path d="M454 318 L496 318" stroke="#ff9d5c" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="494,313 504,318 494,323" fill="#7c9eff"/>
+
+  <rect x="512" y="284" width="432" height="68" rx="10" fill="#182032" stroke="#3a528a"/>
+  <text x="530" y="310" fill="#d9e4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600">SHA256 Sync + NTFS Atomic Write + Git Merge</text>
+  <text x="530" y="332" fill="#9fb5e0" font-family="Cascadia Code, Consolas, monospace" font-size="11">last_good restore · LockFileEx · 3-way merge undo</text>
+
+  <!-- Row 4: Resource meter -->
+  <rect x="36" y="366" width="410" height="68" rx="10" fill="#1b202d" stroke="#30384c"/>
+  <text x="54" y="392" fill="#ffffff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600">4. Live Resource &amp; Latency Meter</text>
+  <text x="54" y="414" fill="#a8b3c8" font-family="Cascadia Code, Consolas, monospace" font-size="11.5">[harness] turn · context · in/cached/out · cost</text>
+
+  <path d="M454 400 L496 400" stroke="#ff9d5c" stroke-width="2" stroke-dasharray="4 3"/>
+  <polygon points="494,395 504,400 494,405" fill="#7c9eff"/>
+
+  <rect x="512" y="366" width="432" height="68" rx="10" fill="#182032" stroke="#3a528a"/>
+  <text x="530" y="392" fill="#d9e4ff" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="600">Full-Screen VT Harness + OKLCH Status Bar</text>
+  <text x="530" y="414" fill="#9fb5e0" font-family="Cascadia Code, Consolas, monospace" font-size="11">8th-cell bar · 5k scrollback dump · Slam stage</text>
+</svg>

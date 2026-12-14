@@ -1,0 +1,27 @@
+[package]
+name = "freehand-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "freehand"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+freehand-core = { path = "../freehand-core" }
+freehand-mcp = { path = "../freehand-mcp" }
+freehand-server = { path = "../freehand-server" }
+freehand-session = { path = "../freehand-session" }
+freehand-winpty = { path = "../freehand-winpty" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+urlencoding.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

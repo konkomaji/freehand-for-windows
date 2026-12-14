@@ -1,0 +1,31 @@
+[package]
+name = "freehand-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+freehand-core = { path = "../freehand-core" }
+freehand-mcp = { path = "../freehand-mcp" }
+freehand-session = { path = "../freehand-session" }
+freehand-winpty = { path = "../freehand-winpty" }
+futures-util.workspace = true
+hex.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

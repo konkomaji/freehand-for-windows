@@ -1,0 +1,17 @@
+name: Feature Request
+description: Propose a Windows improvement or feature consistent with Freehand's minimal design
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the workflow gap or Windows limitation you encountered.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Explain how it works without adding unnecessary heuristics or tool bloat.

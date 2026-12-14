@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 390" width="980" height="390" role="img" aria-label="Freehand for Windows 6-Crate Modular Rust Workspace">
+  <rect width="980" height="390" rx="16" fill="#0f1117" stroke="#2b3142" stroke-width="1.5"/>
+  <text x="36" y="40" fill="#f3f5fa" font-family="Segoe UI, system-ui, sans-serif" font-size="18" font-weight="700">Single-Binary Workspace Architecture (freehand.exe)</text>
+  <text x="36" y="62" fill="#9da7bc" font-family="Segoe UI, system-ui, sans-serif" font-size="12">6 pure Rust crates compiling cleanly on x86_64-pc-windows-msvc with zero external runtime dependencies</text>
+
+  <!-- Top Layer: CLI -->
+  <rect x="260" y="84" width="460" height="64" rx="10" fill="#1e273d" stroke="#7c9eff" stroke-width="1.5"/>
+  <text x="490" y="110" text-anchor="middle" fill="#ffffff" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="700">freehand-cli (freehand.exe)</text>
+  <text x="490" y="132" text-anchor="middle" fill="#a9c0f5" font-family="Cascadia Code, Consolas, monospace" font-size="11">VT TUI (tui/render/meter/style/brand) · Headless -p --json Schema 1 · CLI</text>
+
+  <!-- Connector lines -->
+  <path d="M350 148 L155 186 M440 148 L490 186 M630 148 L825 186" stroke="#4a556e" stroke-width="1.8"/>
+
+  <!-- Middle Row: WinPTY, Session/Server, MCP -->
+  <rect x="36" y="186" width="276" height="82" rx="10" fill="#18202c" stroke="#3c4863"/>
+  <text x="174" y="212" text-anchor="middle" fill="#ffad6b" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700">freehand-winpty</text>
+  <text x="174" y="232" text-anchor="middle" fill="#b7c0d4" font-family="Cascadia Code, Consolas, monospace" font-size="10.5">ConPTY CreatePseudoConsole</text>
+  <text x="174" y="250" text-anchor="middle" fill="#b7c0d4" font-family="Cascadia Code, Consolas, monospace" font-size="10.5">DIB / BITFIELDS / HDROP · FileIndex</text>
+
+  <rect x="352" y="186" width="276" height="82" rx="10" fill="#18202c" stroke="#3c4863"/>
+  <text x="490" y="212" text-anchor="middle" fill="#7ee787" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700">freehand-session + server</text>
+  <text x="490" y="232" text-anchor="middle" fill="#b7c0d4" font-family="Cascadia Code, Consolas, monospace" font-size="10.5">22 Presets · Gateways · Snapshots</text>
+  <text x="490" y="250" text-anchor="middle" fill="#b7c0d4" font-family="Cascadia Code, Consolas, monospace" font-size="10.5">Axum Loopback Web UI · Stats · Export</text>
+
+  <rect x="668" y="186" width="276" height="82" rx="10" fill="#18202c" stroke="#3c4863"/>
+  <text x="806" y="212" text-anchor="middle" fill="#e298f5" font-family="Segoe UI, system-ui, sans-serif" font-size="14" font-weight="700">freehand-mcp</text>
+  <text x="806" y="232" text-anchor="middle" fill="#b7c0d4" font-family="Cascadia Code, Consolas, monospace" font-size="10.5">Stdio &amp; HTTP/SSE MCP Client</text>
+  <text x="806" y="250" text-anchor="middle" fill="#b7c0d4" font-family="Cascadia Code, Consolas, monospace" font-size="10.5">TCP+Token Daemon · ACP v1 Server</text>
+
+  <!-- Connector lines down to core -->
+  <path d="M174 268 L360 302 M490 268 L490 302 M806 268 L620 302" stroke="#4a556e" stroke-width="1.8"/>
+
+  <!-- Bottom Row: Core -->
+  <rect x="130" y="302" width="720" height="66" rx="10" fill="#1b1c29" stroke="#f66c80" stroke-width="1.5"/>
+  <text x="490" y="328" text-anchor="middle" fill="#ffffff" font-family="Segoe UI, system-ui, sans-serif" font-size="15" font-weight="700">freehand-core</text>
+  <text x="490" y="350" text-anchor="middle" fill="#c7d0e2" font-family="Cascadia Code, Consolas, monospace" font-size="11">ReAct Loop · Pooled HTTP/SSE &amp; WS response.steer · OAuth PKCE · SHA256 Trace · Compaction · Win32 LockFileEx &amp; JobObjects</text>
+</svg>

@@ -1,0 +1,33 @@
+name: Bug Report
+description: Report a bug in Freehand for Windows
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug or unexpected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Exact command, slash command, or prompt that reproduces the issue.
+  - type: textarea
+    id: env
+    attributes:
+      label: Output of `freehand doctor`
+      description: Paste non-secret environment info (Windows version, terminal host, shell, provider).
+      placeholder: |
+        Version: Freehand 0.1.5 (x86_64-pc-windows-msvc)
+        Shell: C:\Program Files\Git\bin\bash.exe
+        Terminal: Windows Terminal
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Checklist
+      options:
+        - label: I removed any API keys, tokens, or personal credentials from logs before pasting.
+          required: true

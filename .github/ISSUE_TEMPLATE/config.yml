@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Upstream Freehand
+    url: https://github.com/microsoft/FreeHand
+    about: Original Freehand repository and paper resources
