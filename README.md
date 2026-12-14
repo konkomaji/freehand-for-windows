@@ -154,6 +154,8 @@ freehand stats --days 30 --by-model
 ## Complete Documentation
 
 - [**Documentation Index**](docs/README.md)
+- [**Installation Guide**](docs/installation.md) — Prebuilt `freehand.exe` setup, SHA256 verification, building with Cargo, and provider authentication.
+- [**Troubleshooting Guide**](docs/troubleshooting.md) — TLS/proxy certs, Git Bash vs WSL `bash.exe`, ConPTY/mouse/theme fixes, and diagnostics.
 - [**Architecture & Paper Alignment**](docs/architecture.md) — Core ReAct loop, SHA256 transcript self-editing, compaction, tracing, and crate boundaries.
 - [**CLI & Terminal Harness Guide**](docs/cli-and-tui.md) — Flags, subcommands, Schema 1 NDJSON spec, slash commands, `!`/`!!`, `@`, and TUI keybindings.
 - [**Windows Native Internals**](docs/windows-internals.md) — Job Objects, `LockFileEx`, NTFS atomic writes, ConPTY, `BI_BITFIELDS` clipboard, and loopback TCP+Token daemons.
