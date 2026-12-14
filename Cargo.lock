@@ -512,7 +512,7 @@ dependencies = [
 name = "freehand-core"
 version = "0.1.5"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "dirs",
  "futures-util",
@@ -538,7 +538,7 @@ dependencies = [
 name = "freehand-mcp"
 version = "0.1.5"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "freehand-core",
  "freehand-session",
  "hex",
@@ -559,7 +559,7 @@ name = "freehand-server"
 version = "0.1.5"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "freehand-core",
  "freehand-mcp",
  "freehand-session",
@@ -586,7 +586,7 @@ dependencies = [
 name = "freehand-session"
 version = "0.1.5"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "dirs",
  "freehand-core",
@@ -609,7 +609,7 @@ dependencies = [
 name = "freehand-winpty"
 version = "0.1.5"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "freehand-core",
  "freehand-session",
