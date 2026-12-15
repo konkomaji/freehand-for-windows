@@ -204,8 +204,14 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     (!raw.is_empty()).then(|| PathBuf::from(raw))
 }
 
+/// Drops a leading UTF-8 byte-order mark; Windows editors add one, and `trim()` does not treat it as whitespace.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 pub fn front_matter(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
+    let text = strip_bom(text);
     let lines: Vec<&str> = text.lines().collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
         return out;
@@ -483,8 +489,19 @@ pub fn model_changes(model: &str, api_base: &str, current_effort: &str) -> Model
 }
 
 pub fn new_config(cwd: Option<&Path>, interactive: bool) -> AgentConfig {
-    let settings = load_settings();
+    config_from_settings(&load_settings(), cwd, interactive)
+}
+
+/// A new session's config from the user's settings. Only the settings named here carry over, so a key left out of
+/// this list is silently ignored; add a key here when `config.json` should be able to set it.
+pub fn config_from_settings(settings: &Map<String, Value>, cwd: Option<&Path>, interactive: bool) -> AgentConfig {
     let mut cfg = AgentConfig::default();
+    if let Some(n) = settings.get("max_turns").and_then(Value::as_u64).filter(|n| *n > 0) {
+        cfg.max_turns = Some(n);
+    }
+    if let Some(c) = settings.get("max_cost_usd").and_then(Value::as_f64).filter(|c| *c > 0.0) {
+        cfg.max_cost_usd = Some(c);
+    }
     if let Some(dir) = cwd {
         cfg.workdir = dir.to_string_lossy().into_owned();
     }
@@ -1077,5 +1094,27 @@ mod tests {
         assert!(xml.starts_with("<context>\n<environment>"));
         assert!(xml.contains("</environment>"));
         assert!(xml.trim_end().ends_with("</context>"));
+    }
+
+    #[test]
+    fn front_matter_survives_a_utf8_bom() {
+        let text = "\u{feff}---\nname: demo\ndescription: A skill\n---\nbody";
+        let fm = front_matter(text);
+        assert_eq!(fm.get("name").map(String::as_str), Some("demo"));
+        assert_eq!(fm.get("description").map(String::as_str), Some("A skill"));
+        assert_eq!(strip_bom("plain"), "plain");
+    }
+
+    #[test]
+    fn user_settings_can_cap_turns_and_cost() {
+        let set = |v: Value| -> Map<String, Value> { serde_json::from_value(v).unwrap() };
+        let cfg = config_from_settings(&set(json!({"max_turns": 7, "max_cost_usd": 2.5})), None, false);
+        assert_eq!(cfg.max_turns, Some(7));
+        assert_eq!(cfg.max_cost_usd, Some(2.5));
+        // Nonsense values are ignored, leaving the defaults.
+        let defaults = config_from_settings(&Map::new(), None, false);
+        let bad = config_from_settings(&set(json!({"max_turns": 0, "max_cost_usd": -1})), None, false);
+        assert_eq!(bad.max_turns, defaults.max_turns);
+        assert_eq!(bad.max_cost_usd, None);
     }
 }

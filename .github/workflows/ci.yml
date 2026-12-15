@@ -41,6 +41,9 @@ jobs:
       - name: Run full workspace tests
         run: cargo test --workspace --locked
 
+      - name: Web UI tests (Node, no dependencies)
+        run: node --test tests/web/md_fence.test.js
+
       - name: Build release binary
         run: cargo build --release --locked -p freehand-cli
 

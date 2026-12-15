@@ -3450,8 +3450,9 @@ fn wrap_composer_lines(text: &str, cursor: usize, body_w: usize) -> (Vec<String>
             cur_w = 0;
             continue;
         }
-        let cw = style::char_width(ch).max(1);
-        if cur_w + cw > w && !cur_line.is_empty() {
+        // A combining mark has no width of its own and must stay with its base; a control character takes one column.
+        let cw = if ch.is_control() { 1 } else { style::char_width(ch) };
+        if cw > 0 && cur_w + cw > w && !cur_line.is_empty() {
             out.push(std::mem::take(&mut cur_line));
             cur_w = 0;
             if found_cursor && c_row == out.len() - 1 && idx == safe_cursor {
@@ -3630,5 +3631,17 @@ mod tests {
         assert_eq!(row, lines.len() - 1);
         assert!(col <= 12);
         assert!(lines.iter().all(|l| style::str_width(l) <= 12));
+    }
+
+    #[test]
+    fn a_combining_mark_at_the_edge_stays_with_its_base() {
+        // Eight columns: seven letters, then "e" plus a combining acute accent, which adds no width.
+        let text = "abcdefge\u{0301}";
+        let (lines, _, _) = wrap_composer_lines(text, text.len(), 8);
+        assert_eq!(lines, vec![text.to_string()]);
+        // A ninth column wraps before the base letter, never between it and its mark.
+        let text = "abcdefghe\u{0301}";
+        let (lines, _, _) = wrap_composer_lines(text, text.len(), 8);
+        assert_eq!(lines, vec!["abcdefgh".to_string(), "e\u{0301}".to_string()]);
     }
 }
