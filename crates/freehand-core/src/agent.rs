@@ -1248,7 +1248,7 @@ impl Agent {
             return Ok((None, "none".into()));
         }
         Err(AuthError::NeedLogin(format!(
-            "missing credential for {} (set {:?} or run `freehand login`)",
+            "missing credential for {} (set {:?} or use `/login` / `freehand login`)",
             self.cfg.provider, self.cfg.api_key_env
         )))
     }
@@ -1380,7 +1380,7 @@ impl Agent {
                 let fix = if chatgpt {
                     "Run `/login` to sign in again.".to_string()
                 } else {
-                    format!("Check the key in ${env}, or save a new one with `freehand login`.")
+                    format!("Check the key in ${env}, or save a new one with `/login` (or `freehand login` from shell).")
                 };
                 format!(
                     "{host} did not accept the {} (HTTP 401): {detail} {fix}",

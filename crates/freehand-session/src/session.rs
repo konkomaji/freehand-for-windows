@@ -551,11 +551,19 @@ pub fn credentials_problem(cfg: &AgentConfig) -> Option<String> {
             Some("Not signed in to Google Cloud (`gcloud auth application-default login`)".into())
         };
     }
-    if let Some(env) = cfg.api_key_env.as_deref().filter(|s| !s.is_empty()) {
+    let env_opt = cfg
+        .api_key_env
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let k = prov.default_key_env();
+            (!k.is_empty()).then_some(k)
+        });
+    if let Some(env) = env_opt {
         if store.resolve_api_key(env).is_some() {
             return None;
         }
-        return Some(format!("Missing API key ({env}); run `freehand login`"));
+        return Some(format!("Missing API key ({env}); use `/login` (or `freehand login` from shell)"));
     }
     None
 }

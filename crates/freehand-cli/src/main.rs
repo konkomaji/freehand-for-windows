@@ -161,6 +161,10 @@ enum Commands {
         #[arg(long)]
         live: bool,
     },
+    /// Install freehand.exe into %LOCALAPPDATA%\Programs\Freehand and add to User PATH
+    Install,
+    /// Remove installed freehand.exe from %LOCALAPPDATA%\Programs\Freehand and User PATH
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -216,6 +220,7 @@ enum McpCmd {
 
 #[tokio::main]
 async fn main() {
+    win::ensure_utf8_console();
     let cli = Cli::parse();
     let cwd = cli
         .dir
@@ -226,6 +231,12 @@ async fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("freehand: {e}");
+            if win::is_standalone_console() {
+                eprint!("\nPress Enter to exit...");
+                let _ = io::stderr().flush();
+                let mut _line = String::new();
+                let _ = io::stdin().read_line(&mut _line);
+            }
             1
         }
     };
@@ -1008,7 +1019,99 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
             );
             Ok(0)
         }
+        Commands::Install => {
+            let dst = install_self_to_path()?;
+            println!("Installed Freehand to {}", dst.display());
+            println!("Added {} to your User PATH. Open a new terminal and run `freehand`.", dst.parent().unwrap().display());
+            Ok(0)
+        }
+        Commands::Uninstall => {
+            uninstall_self_from_path()?;
+            println!("Removed Freehand from %LOCALAPPDATA%\\Programs\\Freehand and User PATH.");
+            Ok(0)
+        }
     }
+}
+
+pub fn install_target_exe() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("Programs").join("Freehand").join("freehand.exe");
+        }
+    }
+    win::home_dir().join("bin").join("freehand.exe")
+}
+
+pub fn is_installed_on_system() -> bool {
+    install_target_exe().is_file()
+}
+
+pub fn running_from_downloads() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let low = exe.to_string_lossy().to_ascii_lowercase();
+    low.contains("\\downloads\\") || low.contains("/downloads/")
+}
+
+/// Copies the current executable to `%LOCALAPPDATA%\Programs\Freehand\freehand.exe`,
+/// clears any Mark-of-the-Web `Zone.Identifier` stream, and registers it in User `PATH`.
+pub fn install_self_to_path() -> Result<PathBuf, String> {
+    let src = std::env::current_exe().map_err(|e| format!("cannot locate current executable: {e}"))?;
+    let dst = install_target_exe();
+    let dir = dst.parent().ok_or_else(|| "invalid install directory".to_string())?;
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+
+    let same_file = fs::canonicalize(&src).ok() == fs::canonicalize(&dst).ok();
+    if !same_file {
+        let tmp = dir.join("freehand.exe.tmp");
+        fs::copy(&src, &tmp).map_err(|e| format!("copy failed: {e}"))?;
+        let _ = fs::remove_file(format!("{}:Zone.Identifier", tmp.display()));
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(&tmp, &dst).map_err(|e| format!("install replace failed: {e}"))?;
+    }
+    let _ = fs::remove_file(format!("{}:Zone.Identifier", dst.display()));
+
+    let dir_str = dir.to_string_lossy().replace('\'', "''");
+    let ps_cmd = format!(
+        "$d = '{dir_str}'; $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+         $parts = @(); if ($cur) {{ $parts = $cur -split ';' | Where-Object {{ $_ -ne '' }} }}; \
+         if (-not ($parts | Where-Object {{ $_.TrimEnd('\\') -ieq $d.TrimEnd('\\') }})) {{ \
+           $next = (@($parts + $d)) -join ';'; \
+           [Environment]::SetEnvironmentVariable('Path', $next, 'User') \
+         }}"
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .output();
+    if let Ok(res) = out {
+        if !res.status.success() {
+            return Err(String::from_utf8_lossy(&res.stderr).trim().to_string());
+        }
+    }
+    Ok(dst)
+}
+
+pub fn uninstall_self_from_path() -> Result<(), String> {
+    let dst = install_target_exe();
+    if dst.is_file() {
+        fs::remove_file(&dst).map_err(|e| format!("failed to remove {}: {e}", dst.display()))?;
+    }
+    if let Some(dir) = dst.parent() {
+        let dir_str = dir.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "$d = '{dir_str}'; $cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+             if ($cur) {{ $next = (($cur -split ';') | Where-Object {{ $_ -ne '' -and $_.TrimEnd('\\') -ine $d.TrimEnd('\\') }}) -join ';'; \
+             [Environment]::SetEnvironmentVariable('Path', $next, 'User') }}"
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .output();
+    }
+    Ok(())
 }
 
 #[cfg(test)]

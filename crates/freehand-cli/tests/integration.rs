@@ -391,3 +391,74 @@ async fn streaming_sse_responses_and_forced_overflow_compaction_recover() {
     assert!(stdout.contains("\"text\":\"SSE_\""), "expected SSE delta chunk: {stdout}");
     assert!(stdout.contains("SSE_STREAM_OK"), "expected final SSE reply: {stdout}");
 }
+
+#[test]
+fn conpty_interactive_tui_onboarding_and_no_mouse_hijack() {
+    use freehand_winpty::conpty::ConPtyTerminal;
+
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let exe = bin_path();
+
+    let term = ConPtyTerminal::spawn(work.path(), "tui_test", 36, 110).expect("spawn ConPTY");
+    let cmd = format!(
+        "$env:FREEHAND_HOME='{}'; $env:OPENAI_API_KEY=''; & '{}'; exit $LASTEXITCODE\r\n",
+        home.path().display(),
+        exe.display()
+    );
+    term.write(&cmd).unwrap();
+
+    let mut acc = String::new();
+    let mut cursor = 0usize;
+    let wait_for = |term: &ConPtyTerminal, acc: &mut String, cursor: &mut usize, needle: &str, secs: u64| -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            let snap = term.read(*cursor);
+            *cursor = snap["cursor"].as_u64().unwrap_or(0) as usize;
+            if let Some(s) = snap["output"].as_str() {
+                acc.push_str(s);
+            }
+            if acc.contains(needle) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    };
+
+    assert!(
+        wait_for(&term, &mut acc, &mut cursor, "Trust this project folder", 10),
+        "expected trust prompt in ConPTY; got:\n{acc}"
+    );
+    assert!(
+        !acc.contains("\x1b[?1000h") && !acc.contains("\x1b[?1003h"),
+        "expected mouse capture OFF by default so terminal selection works"
+    );
+
+    // Accept Trust -> must automatically open first-run Login onboarding modal
+    term.write("\r").unwrap();
+    assert!(
+        wait_for(&term, &mut acc, &mut cursor, "First-run setup", 6),
+        "expected automatic first-run login prompt after trust; got:\n{acc}"
+    );
+
+    // Cancel modal and quit cleanly
+    term.write("\x1b").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    term.write("/quit\r").unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while std::time::Instant::now() < deadline && term.is_alive() {
+        let snap = term.read(cursor);
+        cursor = snap["cursor"].as_u64().unwrap_or(0) as usize;
+        if let Some(s) = snap["output"].as_str() {
+            acc.push_str(s);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    term.close();
+    assert!(
+        acc.contains("Trust this project folder") && acc.contains("First-run setup"),
+        "expected full onboarding sequence cleanly"
+    );
+}

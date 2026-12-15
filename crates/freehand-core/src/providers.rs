@@ -1145,6 +1145,9 @@ fn should_use_ws(p: &CallParams<'_>) -> bool {
     if !p.steerable || p.ws_disabled {
         return false;
     }
+    if p.auth_mode != "none" && p.token.is_none() {
+        return false;
+    }
     let host = Url::parse(p.api_base)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
@@ -1166,6 +1169,7 @@ async fn send_responses(
         match send_responses_ws(&url, p, &body, idle_timeout).await {
             Ok(res) => return Ok(res),
             Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
+            Err(e @ ProviderError::HttpStatus { status: 401 | 403, .. }) => return Err(e),
             Err(e) => {
                 if let Some(cb) = &p.on_stream {
                     cb(StreamSignal::TransportFallback(format!(
@@ -1378,7 +1382,18 @@ async fn send_responses_ws(
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(req)
         .await
-        .map_err(|e| ProviderError::Network(e.to_string()))?;
+        .map_err(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                let status = resp.status().as_u16();
+                let retry_after = parse_retry_after(resp.headers());
+                let body = resp
+                    .into_body()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                ProviderError::HttpStatus { status, body, retry_after }
+            }
+            other => ProviderError::Network(other.to_string()),
+        })?;
     let (mut write, mut read) = ws_stream.split();
 
     let mut create = body.clone();

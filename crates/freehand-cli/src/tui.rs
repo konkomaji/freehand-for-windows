@@ -59,6 +59,7 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/usage", "show session tokens and cost"),
     ("/login", "configure API key or ChatGPT login"),
     ("/logout", "remove saved credentials"),
+    ("/install", "install freehand onto Windows PATH"),
     ("/mcp", "list MCP servers and inspect tools"),
     ("/skills", "list available skills"),
     ("/quit", "exit Freehand"),
@@ -71,7 +72,9 @@ struct ScreenGuard {
 
 impl ScreenGuard {
     fn enter(mouse: bool) -> io::Result<Self> {
+        win::ensure_utf8_console();
         terminal::enable_raw_mode()?;
+        win::set_conhost_quick_edit(!mouse);
         let mut out = io::stdout();
         execute!(out, EnterAlternateScreen, EnableBracketedPaste, cursor::Hide)?;
         if mouse {
@@ -88,6 +91,7 @@ impl ScreenGuard {
             return;
         }
         self.mouse = on;
+        win::set_conhost_quick_edit(!on);
         let mut out = io::stdout();
         if on {
             let _ = execute!(out, EnableMouseCapture);
@@ -445,13 +449,14 @@ struct SelectOption {
 
 #[derive(Clone)]
 enum ModalKind {
+    InstallToPath,
     Trust,
-    Model,
+    Model { onboarding: bool },
     Effort,
     Thinking,
     Theme,
     Resume { show_all: bool },
-    LoginService,
+    LoginService { onboarding: bool },
     LogoutService,
     Rewind,
     ConflictUndo,
@@ -471,6 +476,7 @@ enum ActiveModal {
         env_name: String,
         preset_id: String,
         buf: String,
+        onboarding: bool,
     },
     ReverseHistory {
         query: String,
@@ -713,7 +719,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
         blocks.extend(render::replay_blocks(&past_timeline, 40));
     }
 
-    let mut guard = ScreenGuard::enter(true)?;
+    let mut guard = ScreenGuard::enter(false)?;
     let mut composer = Composer::new();
     let mut file_index = inputs::FileIndex::new(cwd.clone());
     let mut history = inputs::ProjectHistory::load(&cwd);
@@ -750,31 +756,8 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     let mut sel_anchor: Option<(usize, usize)> = None;
     let mut sel_end: Option<(usize, usize)> = None;
 
-    // Active modal
-    let mut modal: Option<ActiveModal> = None;
-    if session::trust(&cwd).is_none() {
-        modal = Some(ActiveModal::Select {
-            title: "Trust this project folder?".into(),
-            subtitle: format!(
-                "Load AGENTS.md, CLAUDE.md, skills, hooks, and project MCP servers in {}",
-                cwd.display()
-            ),
-            options: vec![
-                SelectOption {
-                    label: "Yes, trust this project".into(),
-                    hint: "recommended for your own repos".into(),
-                    value: "yes".into(),
-                },
-                SelectOption {
-                    label: "No, keep restricted".into(),
-                    hint: "ignore project instructions and hooks".into(),
-                    value: "no".into(),
-                },
-            ],
-            cursor: 0,
-            kind: ModalKind::Trust,
-        });
-    }
+    // Active onboarding modal chain: Install -> Trust -> Login -> Model
+    let mut modal: Option<ActiveModal> = build_initial_onboarding_modal(&cwd, &state.cfg);
 
     if let Some(first_prompt) = first {
         let p = first_prompt.trim().to_string();
@@ -1380,7 +1363,8 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
         if dirty || busy || slam.active {
             dirty = false;
             let mut out = io::stdout();
-            let _ = queue!(out, cursor::MoveTo(0, 0));
+            let _ = write!(out, "\x1b[?2026h");
+            let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
             for row_i in 0..log_height {
                 let line_idx = view_start + row_i;
                 let _ = queue!(out, terminal::Clear(ClearType::CurrentLine));
@@ -1423,6 +1407,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
             } else {
                 let _ = queue!(out, cursor::Hide);
             }
+            let _ = write!(out, "\x1b[?2026l");
             let _ = out.flush();
         }
 
@@ -1432,9 +1417,9 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
         slam.tick();
 
         if event::poll(Duration::from_millis(wait_ms))? {
-            dirty = true;
             match event::read()? {
                 Event::Paste(pasted) => {
+                    dirty = true;
                     if let Some(ActiveModal::SecretInput { buf, .. }) = modal.as_mut() {
                         buf.push_str(pasted.trim());
                     } else if modal.is_none() {
@@ -1443,16 +1428,19 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                 }
                 Event::Mouse(me) => match me.kind {
                     MouseEventKind::ScrollUp => {
+                        dirty = true;
                         follow_tail = false;
                         scroll_from_bottom = (scroll_from_bottom + 3).min(max_scroll);
                     }
                     MouseEventKind::ScrollDown => {
+                        dirty = true;
                         scroll_from_bottom = scroll_from_bottom.saturating_sub(3);
                         if scroll_from_bottom == 0 {
                             follow_tail = true;
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
+                        dirty = true;
                         let r = me.row as usize;
                         if r < log_height && view_start + r < view_end {
                             sel_anchor = Some((view_start + r, me.column as usize));
@@ -1462,11 +1450,13 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     MouseEventKind::Drag(MouseButton::Left) => {
                         let r = (me.row as usize).min(log_height.saturating_sub(1));
                         if sel_anchor.is_some() && view_start + r < all_lines.len() {
+                            dirty = true;
                             sel_end = Some((view_start + r, me.column as usize));
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         if let (Some(a), Some(b)) = (sel_anchor.take(), sel_end.take()) {
+                            dirty = true;
                             let (lo, hi) = if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) };
                             if hi > lo || (b.1.abs_diff(a.1) >= 2) {
                                 let picked: Vec<String> = (lo..=hi.min(all_lines.len().saturating_sub(1)))
@@ -1482,6 +1472,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     _ => {}
                 },
                 Event::Key(ke) if ke.kind == KeyEventKind::Press || ke.kind == KeyEventKind::Repeat => {
+                    dirty = true;
                     if let Some(m) = modal.take() {
                         match handle_modal_key(
                             m,
@@ -1582,6 +1573,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                 open_in_editor(&tmp);
                                 let _ = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste);
                                 let _ = terminal::enable_raw_mode();
+                                win::set_conhost_quick_edit(!guard.mouse);
                                 if guard.mouse {
                                     let _ = execute!(io::stdout(), EnableMouseCapture);
                                 }
@@ -1617,7 +1609,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     }
 
                     if ke.modifiers.contains(KeyModifiers::ALT) && matches!(ke.code, KeyCode::Char('p') | KeyCode::Char('P')) {
-                        modal = Some(build_model_modal(&state));
+                        modal = Some(build_model_modal(&state, false));
                         continue;
                     }
 
@@ -1808,6 +1800,37 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                         continue;
                                     }
                                 }
+                            }
+
+                            // Handle CLI commands mistakenly typed into the interactive prompt
+                            if trimmed.eq_ignore_ascii_case("freehand login")
+                                || trimmed.eq_ignore_ascii_case("login")
+                            {
+                                modal = Some(build_login_modal(
+                                    false,
+                                    Some("Opened /login (inside the prompt, slash commands start with `/`)"),
+                                ));
+                                continue;
+                            }
+                            if trimmed.eq_ignore_ascii_case("freehand install") {
+                                modal = Some(build_install_modal());
+                                continue;
+                            }
+
+                            // Guard against unauthenticated sends before opening a network request
+                            if !busy && session::credentials_problem(&state.cfg).is_some() {
+                                composer.text = raw_text;
+                                composer.cursor = composer.text.len();
+                                blocks.push(LogBlock::Note {
+                                    text: "No active login or API key configured yet — choose a provider below to continue."
+                                        .into(),
+                                    warn: true,
+                                });
+                                modal = Some(build_login_modal(
+                                    true,
+                                    Some("Sign in with ChatGPT OAuth or paste an API key (your draft is preserved)"),
+                                ));
+                                continue;
                             }
 
                             // Normal user message (with automatic image extraction from paths)
@@ -2082,7 +2105,7 @@ async fn handle_slash_command(
         }
         "/model" => {
             if arg.is_empty() {
-                *modal = Some(build_model_modal(state));
+                *modal = Some(build_model_modal(state, false));
             } else {
                 let mut target_model = arg.to_string();
                 let mut target_prov = state.cfg.provider.clone();
@@ -2224,6 +2247,7 @@ async fn handle_slash_command(
             open_in_editor(&tpath);
             let _ = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste);
             let _ = terminal::enable_raw_mode();
+            win::set_conhost_quick_edit(!guard.mouse);
             if guard.mouse {
                 let _ = execute!(io::stdout(), EnableMouseCapture);
             }
@@ -2306,27 +2330,10 @@ async fn handle_slash_command(
             *modal = Some(build_resume_modal(cwd, false));
         }
         "/login" => {
-            let mut opts = vec![SelectOption {
-                label: "ChatGPT OAuth (browser PKCE)".into(),
-                hint: "OpenAI Responses subscription".into(),
-                value: "chatgpt".into(),
-            }];
-            for svc in session::services() {
-                if !svc.api_key_env.is_empty() {
-                    opts.push(SelectOption {
-                        label: svc.label.to_string(),
-                        hint: format!("{} ({})", svc.api_key_env, svc.default_model),
-                        value: svc.id.to_string(),
-                    });
-                }
-            }
-            *modal = Some(ActiveModal::Select {
-                title: "Sign in or save an API key".into(),
-                subtitle: "Stored safely in ~/.freehand/auth.json".into(),
-                options: opts,
-                cursor: 0,
-                kind: ModalKind::LoginService,
-            });
+            *modal = Some(build_login_modal(false, None));
+        }
+        "/install" => {
+            *modal = Some(build_install_modal());
         }
         "/logout" => {
             let store = Store::default();
@@ -2405,7 +2412,102 @@ fn levenshtein(a: &str, b: &str) -> usize {
     prev[bv.len()]
 }
 
-fn build_model_modal(state: &SharedAgentState) -> ActiveModal {
+fn build_install_modal() -> ActiveModal {
+    ActiveModal::Select {
+        title: "Install Freehand to your Windows PATH?".into(),
+        subtitle: "Copy freehand.exe to %LOCALAPPDATA%\\Programs\\Freehand and add it to User PATH".into(),
+        options: vec![
+            SelectOption {
+                label: "Yes, install & add to PATH".into(),
+                hint: "recommended — launch `freehand` from any folder".into(),
+                value: "install".into(),
+            },
+            SelectOption {
+                label: "Not now, run portable".into(),
+                hint: "continue in the current folder without installing".into(),
+                value: "skip".into(),
+            },
+        ],
+        cursor: 0,
+        kind: ModalKind::InstallToPath,
+    }
+}
+
+fn build_trust_modal(cwd: &Path) -> ActiveModal {
+    ActiveModal::Select {
+        title: "Trust this project folder?".into(),
+        subtitle: format!(
+            "Load AGENTS.md, CLAUDE.md, skills, hooks, and project MCP servers in {}",
+            cwd.display()
+        ),
+        options: vec![
+            SelectOption {
+                label: "Yes, trust this project".into(),
+                hint: "recommended for your own repos".into(),
+                value: "yes".into(),
+            },
+            SelectOption {
+                label: "No, keep restricted".into(),
+                hint: "ignore project instructions and hooks".into(),
+                value: "no".into(),
+            },
+        ],
+        cursor: 0,
+        kind: ModalKind::Trust,
+    }
+}
+
+fn build_login_modal(onboarding: bool, note: Option<&str>) -> ActiveModal {
+    let mut opts = vec![SelectOption {
+        label: "ChatGPT OAuth (browser PKCE)".into(),
+        hint: "OpenAI Responses subscription".into(),
+        value: "chatgpt".into(),
+    }];
+    for svc in session::services() {
+        if !svc.api_key_env.is_empty() {
+            opts.push(SelectOption {
+                label: svc.label.to_string(),
+                hint: format!("{} ({})", svc.api_key_env, svc.default_model),
+                value: svc.id.to_string(),
+            });
+        }
+    }
+    ActiveModal::Select {
+        title: if onboarding {
+            "First-run setup: Sign in or add an API key".into()
+        } else {
+            "Sign in or save an API key".into()
+        },
+        subtitle: note
+            .unwrap_or("Stored safely in ~/.freehand/auth.json (Esc to configure later)")
+            .to_string(),
+        options: opts,
+        cursor: 0,
+        kind: ModalKind::LoginService { onboarding },
+    }
+}
+
+fn build_initial_onboarding_modal(cwd: &Path, cfg: &AgentConfig) -> Option<ActiveModal> {
+    if crate::running_from_downloads() && !crate::is_installed_on_system() {
+        return Some(build_install_modal());
+    }
+    if session::trust(cwd).is_none() {
+        return Some(build_trust_modal(cwd));
+    }
+    if session::credentials_problem(cfg).is_some() {
+        return Some(build_login_modal(
+            true,
+            Some("No API key or ChatGPT login detected — pick a sign-in method to start"),
+        ));
+    }
+    None
+}
+
+fn build_model_modal(state: &SharedAgentState, onboarding: bool) -> ActiveModal {
+    build_model_modal_named(&state.cfg.model, &state.cfg.reasoning_effort, onboarding)
+}
+
+fn build_model_modal_named(current_model: &str, current_effort: &str, onboarding: bool) -> ActiveModal {
     let mut opts = Vec::new();
     let mut seen = HashSet::new();
     let base_models = [
@@ -2434,13 +2536,17 @@ fn build_model_modal(state: &SharedAgentState) -> ActiveModal {
             });
         }
     }
-    let cur = opts.iter().position(|o| o.label == state.cfg.model).unwrap_or(0);
+    let cur = opts.iter().position(|o| o.label == current_model).unwrap_or(0);
     ActiveModal::Select {
-        title: "Select model".into(),
-        subtitle: format!("Current: {} ({})", state.cfg.model, state.cfg.reasoning_effort),
+        title: if onboarding {
+            "Choose your default model".into()
+        } else {
+            "Select model".into()
+        },
+        subtitle: format!("Current: {current_model} ({current_effort}) · change anytime with /model"),
         options: opts,
         cursor: cur,
-        kind: ModalKind::Model,
+        kind: ModalKind::Model { onboarding },
     }
 }
 
@@ -2588,11 +2694,24 @@ async fn handle_modal_key(
             env_name,
             preset_id,
             mut buf,
+            onboarding,
         } => match ke.code {
-            KeyCode::Esc => ModalAction::Close,
+            KeyCode::Esc => {
+                if onboarding {
+                    ModalAction::Keep(build_login_modal(true, None))
+                } else {
+                    ModalAction::Close
+                }
+            }
             KeyCode::Backspace => {
                 buf.pop();
-                ModalAction::Keep(ActiveModal::SecretInput { title, env_name, preset_id, buf })
+                ModalAction::Keep(ActiveModal::SecretInput {
+                    title,
+                    env_name,
+                    preset_id,
+                    buf,
+                    onboarding,
+                })
             }
             KeyCode::Enter => {
                 let val = buf.trim().to_string();
@@ -2604,26 +2723,63 @@ async fn handle_modal_key(
                             warn: false,
                         });
                         if let Some(preset) = session::find_service(&preset_id) {
-                            let chg = session::model_changes(preset.default_model, preset.api_base, &state.cfg.reasoning_effort);
+                            let chg = session::model_changes(
+                                preset.default_model,
+                                preset.api_base,
+                                &state.cfg.reasoning_effort,
+                            );
                             let _ = cmd_tx.send(WorkerCmd::SwitchModel {
                                 model: preset.default_model.to_string(),
                                 api_base: preset.api_base.to_string(),
                                 provider: preset.provider.to_string(),
                                 api_key_env: Some(env_name),
                                 auth: preset.auth_mode.to_string(),
-                                effort: chg.fitted_effort,
+                                effort: chg.fitted_effort.clone(),
                                 context_window: chg.context_window,
                             });
+                            if onboarding {
+                                return ModalAction::Keep(build_model_modal_named(
+                                    preset.default_model,
+                                    &chg.fitted_effort,
+                                    true,
+                                ));
+                            }
+                        } else if onboarding {
+                            return ModalAction::Keep(build_model_modal(state, true));
                         }
                     }
                 }
                 ModalAction::Close
             }
+            KeyCode::Char('v') | KeyCode::Char('V') if ke.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(txt) = clipboard::read_text() {
+                    buf.push_str(txt.trim());
+                }
+                ModalAction::Keep(ActiveModal::SecretInput {
+                    title,
+                    env_name,
+                    preset_id,
+                    buf,
+                    onboarding,
+                })
+            }
             KeyCode::Char(c) if !ke.modifiers.contains(KeyModifiers::CONTROL) => {
                 buf.push(c);
-                ModalAction::Keep(ActiveModal::SecretInput { title, env_name, preset_id, buf })
+                ModalAction::Keep(ActiveModal::SecretInput {
+                    title,
+                    env_name,
+                    preset_id,
+                    buf,
+                    onboarding,
+                })
             }
-            _ => ModalAction::Keep(ActiveModal::SecretInput { title, env_name, preset_id, buf }),
+            _ => ModalAction::Keep(ActiveModal::SecretInput {
+                title,
+                env_name,
+                preset_id,
+                buf,
+                onboarding,
+            }),
         },
         ActiveModal::ReverseHistory {
             mut query,
@@ -2693,7 +2849,26 @@ async fn handle_modal_key(
                 }
             }
             match ke.code {
-                KeyCode::Esc => ModalAction::Close,
+                KeyCode::Esc => match kind {
+                    ModalKind::InstallToPath => {
+                        if session::trust(cwd).is_none() {
+                            ModalAction::Keep(build_trust_modal(cwd))
+                        } else if session::credentials_problem(&state.cfg).is_some() {
+                            ModalAction::Keep(build_login_modal(true, None))
+                        } else {
+                            ModalAction::Close
+                        }
+                    }
+                    ModalKind::Trust => {
+                        let _ = cmd_tx.send(WorkerCmd::SetTrust(false));
+                        if session::credentials_problem(&state.cfg).is_some() {
+                            ModalAction::Keep(build_login_modal(true, None))
+                        } else {
+                            ModalAction::Close
+                        }
+                    }
+                    _ => ModalAction::Close,
+                },
                 KeyCode::Up => {
                     cursor = cursor.saturating_sub(1);
                     ModalAction::Keep(ActiveModal::Select { title, subtitle, options, cursor, kind })
@@ -2707,8 +2882,43 @@ async fn handle_modal_key(
                         return ModalAction::Close;
                     };
                     match kind {
+                        ModalKind::InstallToPath => {
+                            if chosen.value == "install" {
+                                match crate::install_self_to_path() {
+                                    Ok(exe) => {
+                                        blocks.push(LogBlock::Note {
+                                            text: format!(
+                                                "Installed {} (added to User PATH). Run `freehand` from any new terminal!",
+                                                exe.display()
+                                            ),
+                                            warn: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        blocks.push(LogBlock::Error {
+                                            text: format!("Install failed: {e} (continuing portable)"),
+                                        });
+                                    }
+                                }
+                            } else {
+                                blocks.push(LogBlock::Note {
+                                    text: "Continuing in portable mode (run /install or `freehand install` anytime)."
+                                        .into(),
+                                    warn: false,
+                                });
+                            }
+                            if session::trust(cwd).is_none() {
+                                return ModalAction::Keep(build_trust_modal(cwd));
+                            }
+                            if session::credentials_problem(&state.cfg).is_some() {
+                                return ModalAction::Keep(build_login_modal(true, None));
+                            }
+                        }
                         ModalKind::Trust => {
                             let _ = cmd_tx.send(WorkerCmd::SetTrust(chosen.value == "yes"));
+                            if session::credentials_problem(&state.cfg).is_some() {
+                                return ModalAction::Keep(build_login_modal(true, None));
+                            }
                         }
                         ModalKind::Theme => {
                             *theme_mode = chosen.value;
@@ -2723,7 +2933,7 @@ async fn handle_modal_key(
                             let _ = cmd_tx.send(WorkerCmd::SetEffort(chosen.value.clone()));
                             blocks.push(LogBlock::Note { text: format!("Reasoning effort: {}", chosen.value), warn: false });
                         }
-                        ModalKind::Model => {
+                        ModalKind::Model { onboarding } => {
                             let (prov_id, model_id) = if let Some((p, m)) = chosen.value.split_once('|') {
                                 (Some(p), m.to_string())
                             } else {
@@ -2754,11 +2964,15 @@ async fn handle_modal_key(
                                 context_window: chg.context_window,
                             });
                             blocks.push(LogBlock::Note {
-                                text: format!("Switched to {model_id} (effort: {}).", chg.fitted_effort),
+                                text: if onboarding {
+                                    format!("Ready! Using {model_id} (effort: {}). Type a message or /help to start.", chg.fitted_effort)
+                                } else {
+                                    format!("Switched to {model_id} (effort: {}).", chg.fitted_effort)
+                                },
                                 warn: false,
                             });
                         }
-                        ModalKind::LoginService => {
+                        ModalKind::LoginService { onboarding } => {
                             if chosen.value == "chatgpt" {
                                 let store = Store::default();
                                 match store
@@ -2767,11 +2981,21 @@ async fn handle_modal_key(
                                     })
                                     .await
                                 {
-                                    Ok((acct, _)) => blocks.push(LogBlock::Note {
-                                        text: format!("Signed in with ChatGPT ({}).", acct["email"].as_str().unwrap_or("ok")),
-                                        warn: false,
-                                    }),
-                                    Err(e) => blocks.push(LogBlock::Error { text: e.to_string() }),
+                                    Ok((acct, _)) => {
+                                        blocks.push(LogBlock::Note {
+                                            text: format!("Signed in with ChatGPT ({}).", acct["email"].as_str().unwrap_or("ok")),
+                                            warn: false,
+                                        });
+                                        if onboarding {
+                                            return ModalAction::Keep(build_model_modal(state, true));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        blocks.push(LogBlock::Error { text: e.to_string() });
+                                        if onboarding {
+                                            return ModalAction::Keep(build_login_modal(true, Some("Sign-in failed or cancelled — try another method or press Esc")));
+                                        }
+                                    }
                                 }
                             } else if let Some(preset) = session::find_service(&chosen.value) {
                                 return ModalAction::Keep(ActiveModal::SecretInput {
@@ -2779,6 +3003,7 @@ async fn handle_modal_key(
                                     env_name: preset.api_key_env.to_string(),
                                     preset_id: preset.id.to_string(),
                                     buf: String::new(),
+                                    onboarding,
                                 });
                             }
                         }
@@ -2888,5 +3113,25 @@ mod tests {
         assert!(!expanded.contains("[Image #1]"));
 
         assert_eq!(closest_command("/modl", &[]), Some("/model".into()));
+    }
+
+    #[test]
+    fn onboarding_prompts_login_when_trusted_without_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AgentConfig {
+            auth: "bearer".into(),
+            api_key_env: Some("NONEXISTENT_TEST_ENV_KEY_FREEHAND".into()),
+            ..Default::default()
+        };
+        // Simulate an already-trusted directory and verify login modal opens
+        let _ = session::set_trust(dir.path(), true);
+        let modal = build_initial_onboarding_modal(dir.path(), &cfg);
+        assert!(matches!(
+            modal,
+            Some(ActiveModal::Select {
+                kind: ModalKind::LoginService { onboarding: true },
+                ..
+            })
+        ));
     }
 }

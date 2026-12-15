@@ -7,19 +7,21 @@ This guide covers installing and setting up **Freehand for Windows** (`freehand.
 ## Option 1: Download Prebuilt Binary (GitHub Releases — Recommended)
 
 1. Go to the [GitHub Releases](https://github.com/konkomaji/freehand-for-windows/releases) page.
-2. Download `freehand-v0.1.5-x86_64-pc-windows-msvc.zip` (and optionally `freehand-v0.1.5-x86_64-pc-windows-msvc.zip.sha256`).
-3. Verify the SHA256 checksum cleanly in PowerShell:
+2. Download `freehand-v0.1.6-x86_64-pc-windows-msvc.zip` (and optionally `freehand-v0.1.6-x86_64-pc-windows-msvc.zip.sha256`).
+3. **Unblock the downloaded file** before extracting so Windows Defender SmartScreen clears the Internet Zone mark cleanly:
 
 ```powershell
-Get-FileHash .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Get-Content .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip.sha256
+Unblock-File .\freehand-v0.1.6-x86_64-pc-windows-msvc.zip
+Get-FileHash .\freehand-v0.1.6-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-Content .\freehand-v0.1.6-x86_64-pc-windows-msvc.zip.sha256
 ```
 
-4. Extract `freehand.exe` into a folder on your `PATH`, such as `%LOCALAPPDATA%\Programs\Freehand\`, and add that folder to your User `PATH`:
+4. **One-step install onto `PATH`:** Either extract and run `.\freehand.exe install`, or double-click `freehand.exe` in `Downloads` and choose **"Yes, install & add to PATH"** in the first-run prompt (copies `freehand.exe` to `%LOCALAPPDATA%\Programs\Freehand\`, clears `Zone.Identifier`, and adds it to your User `PATH`). Manual PowerShell install also works:
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\Freehand" | Out-Null
-Expand-Archive .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip -DestinationPath "$env:LOCALAPPDATA\Programs\Freehand" -Force
+Expand-Archive .\freehand-v0.1.6-x86_64-pc-windows-msvc.zip -DestinationPath "$env:LOCALAPPDATA\Programs\Freehand" -Force
+Unblock-File "$env:LOCALAPPDATA\Programs\Freehand\freehand.exe"
 $cur = [Environment]::GetEnvironmentVariable("Path", "User")
 $binDir = "$env:LOCALAPPDATA\Programs\Freehand"
 if ($cur -notlike "*$binDir*") {
@@ -97,6 +99,44 @@ freehand
 
 ---
 
+---
+
+## Windows Defender SmartScreen (`Unknown publisher`)
+
+Because unsigned community builds do not carry a paid commercial Authenticode certificate yet, Windows Defender SmartScreen may display:
+
+> *Windows protected your PC — Publisher: Unknown publisher*
+
+**To clear it safely after verifying the SHA256 checksum:**
+- **SmartScreen dialog:** Click **More info** -> **Run anyway**.
+- **PowerShell (clears the downloaded Internet Mark-of-the-Web):**
+  ```powershell
+  Unblock-File .\freehand.exe
+  # And install cleanly onto User PATH:
+  .\freehand.exe install
+  ```
+
+---
+
+## Code Signing for Maintainers (Eliminating SmartScreen Permanently)
+
+`.github/workflows/release.yml` automatically signs `freehand.exe` before packaging releases when maintainer signing credentials are configured via any of the three supported paths:
+
+1. **SignPath Foundation (Free for Eligible Open-Source Repositories):**
+   Apply via [signpath.io](https://signpath.io/Foundation) and connect `konkomaji/freehand-for-windows` so release artifacts are signed automatically with SignPath's trusted OSS certificate upon approval.
+2. **Microsoft Azure Trusted Signing:**
+   Set these GitHub Actions repository secrets and `.github/workflows/release.yml` runs `azure/trusted-signing-action@v0` automatically:
+   - `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`
+   - `AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_CODE_SIGNING_ACCOUNT_NAME`, `AZURE_CERT_PROFILE_NAME`
+3. **OV / EV Code Signing Certificate (`.pfx`):**
+   Base64-encode your `.pfx` (`[Convert]::ToBase64String([IO.File]::ReadAllBytes("cert.pfx"))`) and add these GitHub Actions secrets:
+   - `WINDOWS_CERT_PFX`
+   - `WINDOWS_CERT_PASSWORD`
+
+`.github/workflows/release.yml` signs with `signtool.exe /fd SHA256 /tr http://timestamp.digicert.com /td SHA256` and verifies the signature before publishing the zip & checksum.
+
+---
+
 ## Uninstalling
 
-Remove `freehand.exe` from your `PATH` folder (or run `cargo uninstall freehand-cli`) and optionally delete `%USERPROFILE%\.freehand` (your stored credentials, sessions, and snapshots).
+Run the built-in uninstaller (`freehand uninstall` or `cargo uninstall freehand-cli`) to remove `%LOCALAPPDATA%\Programs\Freehand\freehand.exe` and clean User `PATH`, then optionally delete `%USERPROFILE%\.freehand`.

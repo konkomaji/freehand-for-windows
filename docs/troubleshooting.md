@@ -43,8 +43,8 @@ Solutions for common Windows setup, terminal, proxy/TLS, shell, Git snapshot, an
 
 ## 3. Terminal Display Issues, Mouse Selection, or Color Theme Mismatch
 
-- **Cannot select text normally with the mouse:** Freehand captures mouse wheel scroll & drag-to-copy by default. Run `/mouse` inside an interactive session to toggle mouse capture off so your terminal emulator (Windows Terminal, ConPTY, WezTerm) handles native text selection directly.
-- **Colors look washed out or wrong background contrast:** Run `/theme` inside the session and choose `dark`, `light`, or `auto` (which queries `COLORFGBG` and terminal `OSC 11` background luminance). Also confirm you are running inside Windows Terminal or modern Windows 10/11 ConPTY rather than legacy `conhost` with Virtual Terminal disabled.
+- **Selecting & copying text:** Native terminal text selection (click-and-drag copy in Windows Terminal and QuickEdit in legacy `conhost.exe`) is **enabled by default**. If you prefer in-app TUI mouse wheel scrolling and drag-to-copy, toggle it anytime with `/mouse` inside a session.
+- **Colors, contrast, or legacy `conhost.exe` glyphs:** Freehand enforces UTF-8 (`CP65001`) + Virtual Terminal processing automatically on launch and switches to an aligned 9-column ASCII emblem when legacy `conhost.exe` is detected (or renders OKLCH Braille inside Windows Terminal / WezTerm / VS Code). Run `/theme` inside a session to toggle `auto`, `dark`, or `light`.
 - **Accidentally exited / crashed while terminal stayed raw:** Run `reset` (Git Bash) or close/reopen the tab; under normal exit or `Ctrl+C`/`Ctrl+D`, `ScreenGuard` automatically restores the alternate buffer and dumps up to **5,000** lines into native scrollback.
 
 ---
@@ -68,10 +68,11 @@ Solutions for common Windows setup, terminal, proxy/TLS, shell, Git snapshot, an
 
 ---
 
-## 6. Model API / Authentication Failures
+## 6. Model API / Authentication Failures & SmartScreen
 
+- **Windows Defender SmartScreen (`Unknown publisher`):** Run `Unblock-File .\freehand.exe` in PowerShell (or click **More info -> Run anyway**), then run `.\freehand.exe install` to move it to `%LOCALAPPDATA%\Programs\Freehand` and add it to User `PATH`. See the [Installation Guide](installation.md#windows-defender-smartscreen-unknown-publisher) for code-signing details.
 - **HTTP 401 (`Missing API key` / `Not signed in`):**
-  Run `freehand check --live` or `freehand login [service]`. Saved keys live exclusively under `%FREEHAND_HOME%\auth.json`.
+  Inside an interactive session, type `/login` (with a leading `/`, **not** `freehand login`) to open the sign-in / API-key menu (`Ctrl+V` pastes directly into the key prompt). From PowerShell, run `freehand login` or `freehand check --live`. Saved keys live exclusively under `%FREEHAND_HOME%\auth.json`.
 - **HTTP 400/422 after editing `transcript.json`:**
   Freehand automatically restores `.state\transcript.last_good.json`, notifies the model, and continues. Inspect `%FREEHAND_HOME%\sessions\<id>\log\trace\` via `freehand trace --verify` and `freehand trace --request N`.
 - **Switching models / effort mismatch (`effort` HTTP 400):**

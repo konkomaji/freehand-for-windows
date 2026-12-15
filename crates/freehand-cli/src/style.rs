@@ -1,10 +1,5 @@
-//! Terminal palettes (`dark`/`light`), OSC 11 / `COLORFGBG` theme detection, CJK display-width (`cwidth`),
+//! Terminal palettes (`dark`/`light`), `COLORFGBG` theme detection, CJK display-width (`cwidth`),
 //! punctuation-aware word wrapping, and ANSI control-sequence sanitization for Windows ConPTY/Windows Terminal.
-
-use std::io::{self, Read, Write};
-use std::time::{Duration, Instant};
-
-use crossterm::terminal;
 
 pub type Rgb = (u8, u8, u8);
 
@@ -102,7 +97,7 @@ pub fn reset() -> &'static str {
     "\x1b[0m"
 }
 
-/// Checks `COLORFGBG` first, then probes OSC 11 background luminance safely when attached to an interactive VT.
+/// Checks `COLORFGBG` cleanly without toggling raw stdin modes at startup; defaults to dark.
 pub fn detect_terminal_dark() -> bool {
     if let Ok(cfg) = std::env::var("COLORFGBG") {
         if let Some(last) = cfg.rsplit(';').next().and_then(|s| s.trim().parse::<u8>().ok()) {
@@ -110,60 +105,7 @@ pub fn detect_terminal_dark() -> bool {
             return matches!(last, 0..=6 | 8);
         }
     }
-    if let Some(is_dark) = probe_osc11_dark(Duration::from_millis(45)) {
-        return is_dark;
-    }
     true
-}
-
-fn probe_osc11_dark(timeout: Duration) -> Option<bool> {
-    if terminal::enable_raw_mode().is_err() {
-        return None;
-    }
-    let res = (|| {
-        let mut out = io::stdout();
-        let _ = out.write_all(b"\x1b]11;?\x07");
-        let _ = out.flush();
-        let start = Instant::now();
-        let mut buf = Vec::new();
-        while start.elapsed() < timeout {
-            if crossterm::event::poll(Duration::from_millis(8)).ok() == Some(true) {
-                let mut byte = [0u8; 64];
-                // Read raw stdin bytes when OSC reply arrives via VT stream
-                if let Ok(n) = io::stdin().read(&mut byte) {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&byte[..n]);
-                    let s = String::from_utf8_lossy(&buf);
-                    if let Some(pos) = s.find("rgb:") {
-                        let tail = &s[pos + 4..];
-                        if tail.contains('\x07') || tail.contains("\x1b\\") {
-                            let clean = tail.split(['\x07', '\x1b']).next().unwrap_or("");
-                            let parts: Vec<&str> = clean.split('/').collect();
-                            if parts.len() == 3 {
-                                let parse_chan = |hex: &str| -> Option<f64> {
-                                    let v = u32::from_str_radix(hex.trim(), 16).ok()?;
-                                    let max = ((1u64 << (hex.trim().len() * 4)) - 1).max(1) as f64;
-                                    Some(v as f64 / max)
-                                };
-                                if let (Some(r), Some(g), Some(b)) =
-                                    (parse_chan(parts[0]), parse_chan(parts[1]), parse_chan(parts[2]))
-                                {
-                                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                                    return Some(lum < 0.5);
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        None
-    })();
-    let _ = terminal::disable_raw_mode();
-    res
 }
 
 /// Terminal column width of a Unicode character (handles CJK wide blocks, combining marks, and emoji).

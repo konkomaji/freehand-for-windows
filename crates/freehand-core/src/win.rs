@@ -15,6 +15,11 @@ use windows_sys::Win32::Foundation::{CloseHandle, ERROR_LOCK_VIOLATION, HANDLE, 
 use windows_sys::Win32::Storage::FileSystem::{
     LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
 };
+use windows_sys::Win32::System::Console::{
+    GetConsoleMode, GetConsoleProcessList, GetStdHandle, SetConsoleCP, SetConsoleMode,
+    SetConsoleOutputCP, ENABLE_EXTENDED_FLAGS, ENABLE_MOUSE_INPUT, ENABLE_QUICK_EDIT_MODE,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -41,6 +46,47 @@ pub fn home_dir() -> PathBuf {
     let p = base.join(".freehand");
     let _ = fs::create_dir_all(&p);
     p
+}
+
+/// Forces UTF-8 console code pages (CP65001) and enables VT escape processing for legacy conhost.exe.
+pub fn ensure_utf8_console() {
+    unsafe {
+        let _ = SetConsoleOutputCP(65001);
+        let _ = SetConsoleCP(65001);
+        let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h_out != INVALID_HANDLE_VALUE && !h_out.is_null() {
+            let mut mode = 0u32;
+            if GetConsoleMode(h_out, &mut mode) != 0 {
+                let _ = SetConsoleMode(h_out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+            }
+        }
+    }
+}
+
+/// Toggles legacy conhost.exe QuickEdit native text selection vs raw mouse capture.
+pub fn set_conhost_quick_edit(enable: bool) {
+    unsafe {
+        let h_in = GetStdHandle(STD_INPUT_HANDLE);
+        if h_in == INVALID_HANDLE_VALUE || h_in.is_null() {
+            return;
+        }
+        let mut mode = 0u32;
+        if GetConsoleMode(h_in, &mut mode) == 0 {
+            return;
+        }
+        let next = if enable {
+            (mode | ENABLE_QUICK_EDIT_MODE | ENABLE_EXTENDED_FLAGS) & !ENABLE_MOUSE_INPUT
+        } else {
+            (mode | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS) & !ENABLE_QUICK_EDIT_MODE
+        };
+        let _ = SetConsoleMode(h_in, next);
+    }
+}
+
+/// Returns true when freehand.exe owns its own standalone console window (e.g., Explorer double-click).
+pub fn is_standalone_console() -> bool {
+    let mut pids = [0u32; 2];
+    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) <= 1 }
 }
 
 /// Atomically writes bytes to `path` using a unique temporary file in the same directory.
