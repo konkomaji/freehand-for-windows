@@ -1218,17 +1218,8 @@ impl Agent {
             return Ok((None, "none".into()));
         }
         if auth_mode == "google" {
-            let p = crate::auth::google_credentials_file().ok_or_else(|| {
-                AuthError::NeedLogin("No Google Cloud credentials; run `gcloud auth application-default login`".into())
-            })?;
-            let raw = fs::read_to_string(p).map_err(|e| AuthError::Temporary(e.to_string()))?;
-            let val: Value = serde_json::from_str(&raw).map_err(|e| AuthError::Temporary(e.to_string()))?;
-            if let Some(tok) = val.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                return Ok((Some(tok.to_string()), "google".into()));
-            }
-            return Err(AuthError::NeedLogin(
-                "Google Cloud ADC token missing (run `gcloud auth application-default login`)".into(),
-            ));
+            let tok = crate::auth::google_access_token(force_refresh).await?;
+            return Ok((Some(tok), "google".into()));
         }
         if auth_mode == "chatgpt"
             || (auth_mode == "auto"

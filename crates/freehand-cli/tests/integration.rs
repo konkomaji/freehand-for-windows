@@ -402,7 +402,7 @@ fn conpty_interactive_tui_onboarding_and_no_mouse_hijack() {
 
     let term = ConPtyTerminal::spawn(work.path(), "tui_test", 36, 110).expect("spawn ConPTY");
     let cmd = format!(
-        "$env:FREEHAND_HOME='{}'; $env:OPENAI_API_KEY=''; & '{}'; exit $LASTEXITCODE\r\n",
+        "$env:FREEHAND_HOME='{}'; $env:OPENAI_API_KEY=''; $env:FREEHAND_NO_BROWSER='1'; & '{}'; exit $LASTEXITCODE\r\n",
         home.path().display(),
         exe.display()
     );
@@ -442,7 +442,24 @@ fn conpty_interactive_tui_onboarding_and_no_mouse_hijack() {
         "expected automatic first-run login prompt after trust; got:\n{acc}"
     );
 
-    // Cancel modal and quit cleanly
+    // Select ChatGPT OAuth -> must display non-blocking OAuthWaiting with full URL query params and ZERO cmd.exe errors
+    term.write("\r").unwrap();
+    assert!(
+        wait_for(&term, &mut acc, &mut cursor, "Waiting for ChatGPT browser sign-in", 6),
+        "expected non-blocking OAuth waiting modal; got:\n{acc}"
+    );
+    assert!(
+        acc.contains("response_type=code"),
+        "expected untruncated OAuth query string (not stripped at '&'):\n{acc}"
+    );
+    assert!(
+        !acc.contains("is not recognized as an internal or external command"),
+        "unexpected cmd.exe spill inside TUI:\n{acc}"
+    );
+
+    // Cancel OAuthWaiting -> returns to login modal -> Esc again -> quit cleanly
+    term.write("\x1b").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
     term.write("\x1b").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(120));
     term.write("/quit\r").unwrap();

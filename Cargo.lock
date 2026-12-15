@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-cli"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "chrono",
  "clap",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-mcp"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "freehand-core",
@@ -556,7 +556,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-server"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-session"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -607,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-winpty"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",

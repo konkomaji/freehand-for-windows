@@ -403,6 +403,10 @@ pub fn run_shell_streamed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
 
     let Ok(mut child) = cmd.spawn() else {
         let _ = line_tx.send("Failed to spawn shell".into());

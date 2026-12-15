@@ -567,12 +567,20 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
             .await
             .map_err(|e| AuthError::Temporary(format!("callback accept: {e}")))?;
         let mut buf = vec![0u8; 8192];
-        let n = sock.read(&mut buf).await.unwrap_or(0);
+        let n = match tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            _ => continue,
+        };
+        if n == 0 {
+            // Browser speculative preconnect socket closed with no HTTP request; keep listening
+            continue;
+        }
         let req_text = String::from_utf8_lossy(&buf[..n]);
         let first_line = req_text.lines().next().unwrap_or("");
         let target = first_line.split_whitespace().nth(1).unwrap_or("/");
-        let parsed = Url::parse(&format!("http://127.0.0.1{target}"))
-            .map_err(|_| AuthError::Temporary("invalid callback request".into()))?;
+        let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+            continue;
+        };
         if parsed.path() != CALLBACK_PATH {
             let _ = write_http_html(&mut sock, 404, "Not found.").await;
             continue;
@@ -751,6 +759,92 @@ pub fn google_credentials_file() -> Option<PathBuf> {
         .or_else(dirs::config_dir)?;
     let p = base.join("gcloud").join("application_default_credentials.json");
     p.is_file().then_some(p)
+}
+
+static GOOGLE_TOKEN_CACHE: OnceLock<Mutex<Option<(String, f64)>>> = OnceLock::new();
+
+/// Obtains a Google Cloud OAuth access token for Vertex AI (`auth == "google"`).
+/// Supports direct `access_token`, ADC `authorized_user` refresh token exchange via `oauth2.googleapis.com`,
+/// and `gcloud auth application-default print-access-token` as a fallback.
+pub async fn google_access_token(force_refresh: bool) -> Result<String, AuthError> {
+    if !force_refresh {
+        if let Some((tok, exp)) = GOOGLE_TOKEN_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap()
+            .clone()
+        {
+            if exp - 60.0 > now_epoch() {
+                return Ok(tok);
+            }
+        }
+    }
+
+    if let Some(p) = google_credentials_file() {
+        let raw = fs::read_to_string(&p).map_err(|e| AuthError::Temporary(e.to_string()))?;
+        let val: Value = serde_json::from_str(&raw).map_err(|e| AuthError::Temporary(e.to_string()))?;
+        if let Some(tok) = val.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            *GOOGLE_TOKEN_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() =
+                Some((tok.to_string(), now_epoch() + 3000.0));
+            return Ok(tok.to_string());
+        }
+        if let (Some(cid), Some(csec), Some(rtok)) = (
+            val.get("client_id").and_then(Value::as_str),
+            val.get("client_secret").and_then(Value::as_str),
+            val.get("refresh_token").and_then(Value::as_str),
+        ) {
+            let client = build_http_client(Duration::from_secs(30))?;
+            let resp = client
+                .post("https://oauth2.googleapis.com/token")
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", cid),
+                    ("client_secret", csec),
+                    ("refresh_token", rtok),
+                ])
+                .send()
+                .await
+                .map_err(|e| AuthError::Temporary(format!("Google token refresh failed: {e}")))?;
+            let body = resp.text().await.unwrap_or_default();
+            if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
+                if let Some(tok) = parsed.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    let ttl = parsed.get("expires_in").and_then(Value::as_f64).unwrap_or(3500.0);
+                    *GOOGLE_TOKEN_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() =
+                        Some((tok.to_string(), now_epoch() + ttl));
+                    return Ok(tok.to_string());
+                }
+            }
+            return Err(AuthError::NeedLogin(
+                "The Google Cloud ADC token could not be refreshed; run `gcloud auth application-default login`."
+                    .into(),
+            ));
+        }
+    }
+
+    // Fallback to `gcloud auth application-default print-access-token` for GCE / Workload Identity / non-JSON setups
+    let res = tokio::task::spawn_blocking(|| {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("gcloud")
+            .args(["auth", "application-default", "print-access-token"])
+            .creation_flags(0x0800_0000)
+            .output()
+    })
+    .await
+    .map_err(|e| AuthError::Temporary(e.to_string()))?;
+
+    if let Ok(out) = res {
+        if out.status.success() {
+            let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !tok.is_empty() {
+                *GOOGLE_TOKEN_CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap() =
+                    Some((tok.clone(), now_epoch() + 3000.0));
+                return Ok(tok);
+            }
+        }
+    }
+    Err(AuthError::NeedLogin(
+        "No Google Cloud credentials; run `gcloud auth application-default login`".into(),
+    ))
 }
 
 /// Discovers available models from an OpenAI/compatible `/models` endpoint (supports both ChatGPT plan & standard formats).

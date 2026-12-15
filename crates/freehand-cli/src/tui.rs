@@ -463,6 +463,9 @@ enum ModalKind {
     ConflictRewind { turn_index: usize },
 }
 
+type OAuthDone = (bool, Result<(Value, bool), freehand_core::auth::AuthError>);
+type OAuthRx = tokio::sync::oneshot::Receiver<OAuthDone>;
+
 enum ActiveModal {
     Select {
         title: String,
@@ -475,6 +478,15 @@ enum ActiveModal {
         title: String,
         env_name: String,
         preset_id: String,
+        api_base_override: Option<String>,
+        buf: String,
+        onboarding: bool,
+    },
+    PlaceInput {
+        title: String,
+        hint: String,
+        preset_id: String,
+        placeholder: String,
         buf: String,
         onboarding: bool,
     },
@@ -482,6 +494,10 @@ enum ActiveModal {
         query: String,
         matches: Vec<String>,
         cursor: usize,
+    },
+    OAuthWaiting {
+        url: String,
+        onboarding: bool,
     },
 }
 
@@ -743,6 +759,8 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     let mut status_flash: Option<(String, Instant)> = None;
     let mut shell_rx: Option<mpsc::UnboundedReceiver<String>> = None;
     let mut shell_exit_rx: Option<tokio::sync::oneshot::Receiver<(String, bool, i32)>> = None;
+    let mut oauth_rx: Option<OAuthRx> = None;
+    let mut oauth_task: Option<tokio::task::JoinHandle<()>> = None;
 
     // Search state (`Ctrl+F`)
     let mut search_active = false;
@@ -1073,6 +1091,48 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                 WorkerEv::Note { text, warn } => {
                     blocks.push(LogBlock::Note { text, warn });
                 }
+            }
+        }
+
+        // Drain completed ChatGPT OAuth background flow if active
+        if let Some(rx) = oauth_rx.as_mut() {
+            match rx.try_recv() {
+                Ok((onboarding, res)) => {
+                    oauth_rx = None;
+                    oauth_task = None;
+                    dirty = true;
+                    if matches!(modal, Some(ActiveModal::OAuthWaiting { .. })) {
+                        modal = None;
+                    }
+                    match res {
+                        Ok((acct, _)) => {
+                            blocks.push(LogBlock::Note {
+                                text: format!(
+                                    "Signed in with ChatGPT ({}).",
+                                    acct["email"].as_str().unwrap_or("ok")
+                                ),
+                                warn: false,
+                            });
+                            if onboarding {
+                                modal = Some(build_model_modal(&state, true));
+                            }
+                        }
+                        Err(e) => {
+                            blocks.push(LogBlock::Error { text: e.to_string() });
+                            if onboarding {
+                                modal = Some(build_login_modal(
+                                    true,
+                                    Some("ChatGPT sign-in failed or timed out — try again or use an API key"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    oauth_rx = None;
+                    oauth_task = None;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             }
         }
 
@@ -1420,10 +1480,12 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
             match event::read()? {
                 Event::Paste(pasted) => {
                     dirty = true;
-                    if let Some(ActiveModal::SecretInput { buf, .. }) = modal.as_mut() {
-                        buf.push_str(pasted.trim());
-                    } else if modal.is_none() {
-                        composer.insert_paste(&pasted);
+                    match modal.as_mut() {
+                        Some(ActiveModal::SecretInput { buf, .. } | ActiveModal::PlaceInput { buf, .. }) => {
+                            buf.push_str(pasted.trim());
+                        }
+                        None => composer.insert_paste(&pasted),
+                        _ => {}
                     }
                 }
                 Event::Mouse(me) => match me.kind {
@@ -1484,6 +1546,8 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             &cwd,
                             &cmd_tx,
                             &mut blocks,
+                            &mut oauth_rx,
+                            &mut oauth_task,
                         )
                         .await
                         {
@@ -1908,6 +1972,9 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
         }
     }
 
+    if let Some(h) = oauth_task.take() {
+        h.abort();
+    }
     guard.final_scrollback = rendered_lines_cache;
     drop(guard);
     println!(
@@ -2464,13 +2531,16 @@ fn build_login_modal(onboarding: bool, note: Option<&str>) -> ActiveModal {
         value: "chatgpt".into(),
     }];
     for svc in session::services() {
-        if !svc.api_key_env.is_empty() {
-            opts.push(SelectOption {
-                label: svc.label.to_string(),
-                hint: format!("{} ({})", svc.api_key_env, svc.default_model),
-                value: svc.id.to_string(),
-            });
-        }
+        let hint = if svc.api_key_env.is_empty() {
+            format!("gcloud ADC ({})", svc.default_model)
+        } else {
+            format!("{} ({})", svc.api_key_env, svc.default_model)
+        };
+        opts.push(SelectOption {
+            label: svc.label.to_string(),
+            hint,
+            value: svc.id.to_string(),
+        });
     }
     ActiveModal::Select {
         title: if onboarding {
@@ -2641,6 +2711,16 @@ fn render_modal(modal: &ActiveModal, cols: usize, pal: &Palette) -> Vec<String> 
                 }
             }
         }
+        ActiveModal::PlaceInput { title, hint, buf, .. } => {
+            out.push(format!("  {}\x1b[1m{title}\x1b[0m{}", style::fg(pal.text), style::reset()));
+            out.push(format!(
+                "  {}{hint}: {}{}█  (Enter confirm · Esc cancel){}",
+                style::fg(pal.accent),
+                style::fg(pal.text),
+                buf,
+                style::reset()
+            ));
+        }
         ActiveModal::SecretInput { title, env_name, buf, .. } => {
             let masked = "*".repeat(buf.len().min(32));
             out.push(format!("  {}\x1b[1m{title}\x1b[0m{}", style::fg(pal.text), style::reset()));
@@ -2666,6 +2746,23 @@ fn render_modal(modal: &ActiveModal, cols: usize, pal: &Palette) -> Vec<String> 
                 }
             }
         }
+        ActiveModal::OAuthWaiting { url, .. } => {
+            out.push(format!(
+                "  {}\x1b[1mWaiting for ChatGPT browser sign-in...\x1b[0m{}",
+                style::fg(pal.text),
+                style::reset()
+            ));
+            out.push(format!(
+                "  {}Complete sign-in in your browser (press C to copy link · Esc to cancel):{}",
+                style::fg(pal.muted),
+                style::reset()
+            ));
+            if !url.is_empty() {
+                for line in style::wrap_plain(url, w.saturating_sub(4).max(20)) {
+                    out.push(format!("  {}{}{}", style::fg(pal.accent), line, style::reset()));
+                }
+            }
+        }
     }
     out
 }
@@ -2687,12 +2784,156 @@ async fn handle_modal_key(
     cwd: &Path,
     cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
     blocks: &mut Vec<LogBlock>,
+    oauth_rx: &mut Option<OAuthRx>,
+    oauth_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) -> ModalAction {
     match modal {
+        ActiveModal::OAuthWaiting { url, onboarding } => match ke.code {
+            KeyCode::Esc => {
+                if let Some(h) = oauth_task.take() {
+                    h.abort();
+                }
+                *oauth_rx = None;
+                if onboarding {
+                    ModalAction::Keep(build_login_modal(
+                        true,
+                        Some("Cancelled browser sign-in — pick a method or press Esc"),
+                    ))
+                } else {
+                    ModalAction::Close
+                }
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                if !url.is_empty() && clipboard::copy_text(&url).is_ok() {
+                    blocks.push(LogBlock::Note {
+                        text: "Copied ChatGPT sign-in URL to clipboard.".into(),
+                        warn: false,
+                    });
+                }
+                ModalAction::Keep(ActiveModal::OAuthWaiting { url, onboarding })
+            }
+            _ => ModalAction::Keep(ActiveModal::OAuthWaiting { url, onboarding }),
+        },
+        ActiveModal::PlaceInput {
+            title,
+            hint,
+            preset_id,
+            placeholder,
+            mut buf,
+            onboarding,
+        } => match ke.code {
+            KeyCode::Esc => {
+                if onboarding {
+                    ModalAction::Keep(build_login_modal(true, None))
+                } else {
+                    ModalAction::Close
+                }
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+                ModalAction::Keep(ActiveModal::PlaceInput {
+                    title,
+                    hint,
+                    preset_id,
+                    placeholder,
+                    buf,
+                    onboarding,
+                })
+            }
+            KeyCode::Enter => {
+                let val = buf.trim().to_string();
+                if val.is_empty() {
+                    return ModalAction::Keep(ActiveModal::PlaceInput {
+                        title,
+                        hint,
+                        preset_id,
+                        placeholder,
+                        buf,
+                        onboarding,
+                    });
+                }
+                if let Some(preset) = session::find_service(&preset_id) {
+                    let resolved_base = preset.api_base.replace(&placeholder, &val);
+                    if preset.auth_mode == "google" {
+                        let chg = session::model_changes(
+                            preset.default_model,
+                            &resolved_base,
+                            &state.cfg.reasoning_effort,
+                        );
+                        let _ = cmd_tx.send(WorkerCmd::SwitchModel {
+                            model: preset.default_model.to_string(),
+                            api_base: resolved_base,
+                            provider: preset.provider.to_string(),
+                            api_key_env: None,
+                            auth: "google".into(),
+                            effort: chg.fitted_effort.clone(),
+                            context_window: chg.context_window,
+                        });
+                        blocks.push(LogBlock::Note {
+                            text: format!(
+                                "Configured {} using Google Cloud ADC (`gcloud auth application-default login`).",
+                                preset.label
+                            ),
+                            warn: false,
+                        });
+                        if onboarding {
+                            return ModalAction::Keep(build_model_modal_named(
+                                preset.default_model,
+                                &chg.fitted_effort,
+                                true,
+                            ));
+                        }
+                        return ModalAction::Close;
+                    }
+                    return ModalAction::Keep(ActiveModal::SecretInput {
+                        title: format!("Paste API key for {}", preset.label),
+                        env_name: preset.api_key_env.to_string(),
+                        preset_id: preset.id.to_string(),
+                        api_base_override: Some(resolved_base),
+                        buf: String::new(),
+                        onboarding,
+                    });
+                }
+                ModalAction::Close
+            }
+            KeyCode::Char('v') | KeyCode::Char('V') if ke.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(txt) = clipboard::read_text() {
+                    buf.push_str(txt.trim());
+                }
+                ModalAction::Keep(ActiveModal::PlaceInput {
+                    title,
+                    hint,
+                    preset_id,
+                    placeholder,
+                    buf,
+                    onboarding,
+                })
+            }
+            KeyCode::Char(c) if !ke.modifiers.contains(KeyModifiers::CONTROL) => {
+                buf.push(c);
+                ModalAction::Keep(ActiveModal::PlaceInput {
+                    title,
+                    hint,
+                    preset_id,
+                    placeholder,
+                    buf,
+                    onboarding,
+                })
+            }
+            _ => ModalAction::Keep(ActiveModal::PlaceInput {
+                title,
+                hint,
+                preset_id,
+                placeholder,
+                buf,
+                onboarding,
+            }),
+        },
         ActiveModal::SecretInput {
             title,
             env_name,
             preset_id,
+            api_base_override,
             mut buf,
             onboarding,
         } => match ke.code {
@@ -2709,6 +2950,7 @@ async fn handle_modal_key(
                     title,
                     env_name,
                     preset_id,
+                    api_base_override,
                     buf,
                     onboarding,
                 })
@@ -2723,14 +2965,15 @@ async fn handle_modal_key(
                             warn: false,
                         });
                         if let Some(preset) = session::find_service(&preset_id) {
+                            let target_base = api_base_override.unwrap_or_else(|| preset.api_base.to_string());
                             let chg = session::model_changes(
                                 preset.default_model,
-                                preset.api_base,
+                                &target_base,
                                 &state.cfg.reasoning_effort,
                             );
                             let _ = cmd_tx.send(WorkerCmd::SwitchModel {
                                 model: preset.default_model.to_string(),
-                                api_base: preset.api_base.to_string(),
+                                api_base: target_base,
                                 provider: preset.provider.to_string(),
                                 api_key_env: Some(env_name),
                                 auth: preset.auth_mode.to_string(),
@@ -2759,6 +3002,7 @@ async fn handle_modal_key(
                     title,
                     env_name,
                     preset_id,
+                    api_base_override,
                     buf,
                     onboarding,
                 })
@@ -2769,6 +3013,7 @@ async fn handle_modal_key(
                     title,
                     env_name,
                     preset_id,
+                    api_base_override,
                     buf,
                     onboarding,
                 })
@@ -2777,6 +3022,7 @@ async fn handle_modal_key(
                 title,
                 env_name,
                 preset_id,
+                api_base_override,
                 buf,
                 onboarding,
             }),
@@ -2974,34 +3220,83 @@ async fn handle_modal_key(
                         }
                         ModalKind::LoginService { onboarding } => {
                             if chosen.value == "chatgpt" {
+                                if let Some(prev) = oauth_task.take() {
+                                    prev.abort();
+                                }
+                                *oauth_rx = None;
+
                                 let store = Store::default();
-                                match store
-                                    .login_chatgpt(false, |url| {
-                                        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
-                                    })
+                                let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
+                                let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                                let url_slot = std::sync::Mutex::new(Some(url_tx));
+                                let handle = tokio::spawn(async move {
+                                    let res = store
+                                        .login_chatgpt(false, |u| {
+                                            if let Some(tx) = url_slot.lock().unwrap().take() {
+                                                let _ = tx.send(u.to_string());
+                                            }
+                                        })
+                                        .await;
+                                    let _ = done_tx.send((onboarding, res));
+                                });
+
+                                let auth_url = tokio::time::timeout(Duration::from_millis(600), url_rx)
                                     .await
-                                {
-                                    Ok((acct, _)) => {
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .unwrap_or_default();
+                                if !auth_url.is_empty() {
+                                    if let Err(e) = win::open_url(&auth_url) {
                                         blocks.push(LogBlock::Note {
-                                            text: format!("Signed in with ChatGPT ({}).", acct["email"].as_str().unwrap_or("ok")),
-                                            warn: false,
+                                            text: format!(
+                                                "Could not auto-launch browser ({e}); open the URL below manually."
+                                            ),
+                                            warn: true,
                                         });
-                                        if onboarding {
-                                            return ModalAction::Keep(build_model_modal(state, true));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        blocks.push(LogBlock::Error { text: e.to_string() });
-                                        if onboarding {
-                                            return ModalAction::Keep(build_login_modal(true, Some("Sign-in failed or cancelled — try another method or press Esc")));
-                                        }
                                     }
                                 }
+                                *oauth_task = Some(handle);
+                                *oauth_rx = Some(done_rx);
+                                return ModalAction::Keep(ActiveModal::OAuthWaiting {
+                                    url: auth_url,
+                                    onboarding,
+                                });
                             } else if let Some(preset) = session::find_service(&chosen.value) {
+                                if preset.api_base.contains("{region}") {
+                                    return ModalAction::Keep(ActiveModal::PlaceInput {
+                                        title: format!("Configure {}", preset.label),
+                                        hint: "AWS region".into(),
+                                        preset_id: preset.id.to_string(),
+                                        placeholder: "{region}".into(),
+                                        buf: "us-east-1".into(),
+                                        onboarding,
+                                    });
+                                }
+                                if preset.api_base.contains("{resource}") {
+                                    return ModalAction::Keep(ActiveModal::PlaceInput {
+                                        title: format!("Configure {}", preset.label),
+                                        hint: "Azure resource name".into(),
+                                        preset_id: preset.id.to_string(),
+                                        placeholder: "{resource}".into(),
+                                        buf: String::new(),
+                                        onboarding,
+                                    });
+                                }
+                                if preset.api_base.contains("{project}") {
+                                    return ModalAction::Keep(ActiveModal::PlaceInput {
+                                        title: format!("Configure {}", preset.label),
+                                        hint: "Google Cloud project ID".into(),
+                                        preset_id: preset.id.to_string(),
+                                        placeholder: "{project}".into(),
+                                        buf: String::new(),
+                                        onboarding,
+                                    });
+                                }
                                 return ModalAction::Keep(ActiveModal::SecretInput {
                                     title: format!("Paste API key for {}", preset.label),
                                     env_name: preset.api_key_env.to_string(),
                                     preset_id: preset.id.to_string(),
+                                    api_base_override: None,
                                     buf: String::new(),
                                     onboarding,
                                 });

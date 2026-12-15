@@ -9,6 +9,7 @@ mod tui;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -453,6 +454,14 @@ fn read_secret_prompt(label: &str) -> Result<String, String> {
     Ok(key.trim().to_string())
 }
 
+fn read_line_prompt(label: &str) -> Result<String, String> {
+    eprint!("{label}: ");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    Ok(line.trim().to_string())
+}
+
 async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
     match cmd {
         Commands::Login {
@@ -475,9 +484,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                     .login_chatgpt(false, |url| {
                         println!("Sign in at:\n{url}");
                         if !no_browser {
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", url])
-                                .spawn();
+                            let _ = win::open_url(url);
                         }
                     })
                     .await
@@ -492,6 +499,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
             if preset.is_none() && api_base.is_none() {
                 return Err(format!("Unknown service preset `{svc}` (or pass `--api-base`)"));
             }
+            let target_auth = preset.map(|p| p.auth_mode).unwrap_or("api_key");
             let target_env = key_env
                 .or_else(|| preset.map(|p| p.api_key_env.to_string()))
                 .filter(|s| !s.is_empty())
@@ -499,14 +507,29 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
             let mut target_base = api_base
                 .or_else(|| preset.map(|p| p.api_base.to_string()))
                 .unwrap_or_default();
-            if let Some(r) = &region {
-                target_base = target_base.replace("{region}", r);
+            if target_base.contains("{region}") {
+                let r = region.unwrap_or_else(|| "us-east-1".into());
+                target_base = target_base.replace("{region}", &r);
             }
-            if let Some(res) = &resource {
-                target_base = target_base.replace("{resource}", res);
+            if target_base.contains("{resource}") {
+                let res = match resource {
+                    Some(v) => v,
+                    None => read_line_prompt("Azure resource name (e.g. my-resource)")?,
+                };
+                if res.trim().is_empty() {
+                    return Err("Missing Azure --resource name".into());
+                }
+                target_base = target_base.replace("{resource}", res.trim());
             }
-            if let Some(proj) = &project {
-                target_base = target_base.replace("{project}", proj);
+            if target_base.contains("{project}") {
+                let proj = match project {
+                    Some(v) => v,
+                    None => read_line_prompt("Google Cloud project ID (e.g. my-project)")?,
+                };
+                if proj.trim().is_empty() {
+                    return Err("Missing Google Cloud --project ID".into());
+                }
+                target_base = target_base.replace("{project}", proj.trim());
             }
             let target_prov = provider
                 .or_else(|| preset.map(|p| p.provider.to_string()))
@@ -516,6 +539,17 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 .unwrap_or_else(|| session::DEFAULT_MODEL.to_string());
 
             let label = preset.map(|p| p.label).unwrap_or(svc.as_str());
+            if target_auth == "google" {
+                let _ = freehand_core::auth::google_access_token(false)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let _ = session::save_setting("provider", json!(target_prov));
+                let _ = session::save_setting("api_base", json!(target_base));
+                let _ = session::save_setting("auth", json!("google"));
+                let _ = session::save_setting("model", json!(target_model));
+                println!("Configured {} ({}) as default provider.", label, target_base);
+                return Ok(0);
+            }
             let key = match api_key {
                 Some(k) => k,
                 None => read_secret_prompt(label)?,
@@ -530,6 +564,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 let _ = session::save_setting("provider", json!(target_prov));
                 let _ = session::save_setting("api_base", json!(target_base));
                 let _ = session::save_setting("api_key_env", json!(target_env));
+                let _ = session::save_setting("auth", json!(target_auth));
                 let _ = session::save_setting("model", json!(target_model));
             }
             println!(
@@ -596,7 +631,9 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 }
             }
             let store = Store::default();
-            let tok = if cfg.auth == "chatgpt"
+            let tok = if cfg.auth == "google" {
+                auth::google_access_token(false).await.ok()
+            } else if cfg.auth == "chatgpt"
                 || (cfg.auth == "auto"
                     && ProviderKind::from_name(&cfg.provider) == ProviderKind::Responses
                     && store.has_login())
@@ -897,9 +934,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
             });
             println!("Freehand Web UI (Windows native): {url}");
             if !no_browser {
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &url])
-                    .spawn();
+                let _ = win::open_url(&url);
             }
             let _ = handle.await;
             daemon::clear_running();
@@ -998,7 +1033,9 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
             }
             if live {
                 let store = Store::default();
-                let tok = if cfg.auth == "chatgpt"
+                let tok = if cfg.auth == "google" {
+                    Some(auth::google_access_token(false).await.map_err(|e| e.to_string())?)
+                } else if cfg.auth == "chatgpt"
                     || (cfg.auth == "auto"
                         && ProviderKind::from_name(&cfg.provider) == ProviderKind::Responses
                         && store.has_login())
@@ -1086,6 +1123,7 @@ pub fn install_self_to_path() -> Result<PathBuf, String> {
     );
     let out = std::process::Command::new("powershell.exe")
         .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .creation_flags(0x0800_0000)
         .output();
     if let Ok(res) = out {
         if !res.status.success() {
@@ -1109,6 +1147,7 @@ pub fn uninstall_self_from_path() -> Result<(), String> {
         );
         let _ = std::process::Command::new("powershell.exe")
             .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .creation_flags(0x0800_0000)
             .output();
     }
     Ok(())

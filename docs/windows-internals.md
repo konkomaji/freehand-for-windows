@@ -35,3 +35,9 @@ Because `AF_UNIX` domain socket permissions and behavior differ across Windows b
 ## 6. TLS & Corporate Proxies (`freehand-core/src/auth.rs`)
 
 `shared_http_client()` initializes a pooled `reqwest::Client` (reusing HTTP/2 connections and TLS session state across turns) and automatically loads custom PEM certificates from `SSL_CERT_FILE` when set.
+
+## 7. Direct Win32 Browser Dispatch, `conhost.exe` Selection & PATH Installer
+
+- **Browser URL Launch (`win::open_url`):** Calls `ShellExecuteW(..., "open", url, ..., SW_SHOWNORMAL)` directly in-process via `shell32.dll` rather than `cmd.exe /C start`. Because `cmd.exe` splits unquoted `&` query strings (which previously truncated ChatGPT OAuth URLs at `?client_id=dynamic_agent_client` and leaked errors into raw mode), `ShellExecuteW` preserves full OAuth URLs cleanly with zero console leakage. `wait_for_callback` also uses a 3-second socket read timeout so Chrome/Edge preconnect sockets cannot block loopback sign-in.
+- **Console Host (`conhost.exe`) & Synchronized VT Painting (`win.rs`, `tui.rs`, `brand.rs`):** Enforces UTF-8 (`SetConsoleOutputCP(65001)` / `SetConsoleCP(65001)`) and `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on startup; disables mouse capture by default (`ENABLE_QUICK_EDIT_MODE` preserved in raw mode via `set_conhost_quick_edit`) so native text selection works in both Windows Terminal and `conhost.exe` (`/mouse` toggles optional in-app scroll/drag-copy); renders frames inside `\x1b[?2026h`..`l` synchronized updates with cursor hiding before `MoveTo(0, 0)`; and switches `brand.rs` to an aligned 9-column ASCII emblem when legacy `conhost.exe` is detected.
+- **Self-Contained Installer (`freehand install` / `freehand uninstall`):** Copies `freehand.exe` into `%LOCALAPPDATA%\Programs\Freehand\freehand.exe`, removes the NTFS `Zone.Identifier` ADS tag, and registers `%LOCALAPPDATA%\Programs\Freehand` in User `PATH`.

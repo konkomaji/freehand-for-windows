@@ -959,6 +959,17 @@ pub fn build_chat_body(p: &CallParams<'_>, no_stream_options: bool) -> Value {
         || interleaved_re.is_match(&slug)
         || host.contains("openrouter.ai");
 
+    let fill_empty = host.ends_with("deepseek.com")
+        || host.ends_with("moonshot.ai")
+        || host.ends_with("moonshot.cn")
+        || host.ends_with("kimi.ai")
+        || host.ends_with("kimi.com")
+        || host.ends_with("bigmodel.cn")
+        || host.ends_with("z.ai")
+        || Regex::new(r"^(?:deepseek-(?:reasoner|r\d|v[4-9])|kimi-k[2-9]|glm-)")
+            .unwrap()
+            .is_match(&slug);
+
     let send_reasoning = match p.send_reasoning {
         Some(Value::Bool(b)) => *b,
         Some(Value::String(s)) if matches!(s.as_str(), "on" | "true" | "always") => true,
@@ -976,6 +987,12 @@ pub fn build_chat_body(p: &CallParams<'_>, no_stream_options: bool) -> Value {
                     obj.remove("reasoning_content");
                     obj.remove("reasoning");
                     obj.remove("reasoning_details");
+                } else if fill_empty
+                    && obj.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+                    && !obj.contains_key("reasoning_content")
+                    && !obj.contains_key("reasoning")
+                {
+                    obj.insert("reasoning_content".into(), json!(""));
                 }
                 if obj.get("content").is_none_or(Value::is_null) {
                     obj.insert("content".into(), json!(""));
@@ -1024,16 +1041,7 @@ pub fn build_chat_body(p: &CallParams<'_>, no_stream_options: bool) -> Value {
         };
         body[key] = json!(max_tok);
     }
-    if !p.reasoning_effort.is_empty() {
-        let off = matches!(p.reasoning_effort, "none" | "off");
-        if host.contains("openrouter.ai") {
-            body["reasoning"] = json!({ "effort": if off { "none" } else { p.reasoning_effort } });
-        } else if host.ends_with("deepseek.com") || slug.starts_with("deepseek-reasoner") || slug.starts_with("deepseek-v") {
-            body["thinking"] = json!({ "type": if off { "disabled" } else { "enabled" } });
-        } else if !off {
-            body["reasoning_effort"] = json!(p.reasoning_effort);
-        }
-    }
+    apply_chat_effort(&mut body, p.reasoning_effort, &host, &slug);
     if let Some(extra) = p.request_extra.and_then(Value::as_object) {
         if let Some(bobj) = body.as_object_mut() {
             for (k, v) in extra {
@@ -1042,6 +1050,150 @@ pub fn build_chat_body(p: &CallParams<'_>, no_stream_options: bool) -> Value {
         }
     }
     body
+}
+
+/// Applies provider-native reasoning/thinking fields matching official `providers.py::_chat_effort`.
+fn apply_chat_effort(body: &mut Value, effort: &str, host: &str, slug: &str) {
+    if effort.is_empty() {
+        return;
+    }
+    let off = matches!(effort, "none" | "off");
+    if host.contains("openrouter.ai") {
+        body["reasoning"] = json!({ "effort": if off { "none" } else { effort } });
+        return;
+    }
+    if host.ends_with(".mistral.ai") && slug.starts_with("deepseek-v4") {
+        body["reasoning_effort"] = json!(if off { "none" } else { effort });
+        return;
+    }
+    if host.ends_with("deepseek.com")
+        || slug.starts_with("deepseek-reasoner")
+        || slug.starts_with("deepseek-v3.2")
+        || slug.starts_with("deepseek-v4")
+    {
+        if off {
+            body["thinking"] = json!({ "type": "disabled" });
+        } else {
+            body["thinking"] = json!({ "type": "enabled" });
+            if slug.starts_with("deepseek-v4") || slug.starts_with("deepseek-flash") {
+                body["reasoning_effort"] = json!(effort);
+            }
+        }
+        return;
+    }
+    if host.ends_with("moonshot.ai")
+        || host.ends_with("moonshot.cn")
+        || host.ends_with("kimi.ai")
+        || host.ends_with("kimi.com")
+        || slug.starts_with("kimi-k2")
+        || slug.starts_with("kimi-k3")
+    {
+        if slug.starts_with("kimi-k3") {
+            if !off {
+                body["reasoning_effort"] = json!(effort);
+            }
+        } else if slug.starts_with("kimi-k2.7") {
+            body["thinking"] = json!({ "type": "enabled" });
+        } else if slug.starts_with("kimi-k2.5") || slug.starts_with("kimi-k2.6") {
+            body["thinking"] = json!({ "type": if off { "disabled" } else { "enabled" } });
+        }
+        return;
+    }
+    if host.ends_with("bigmodel.cn")
+        || host.ends_with("z.ai")
+        || slug.starts_with("glm-4.5")
+        || slug.starts_with("glm-4.6")
+        || slug.starts_with("glm-4.7")
+        || slug.starts_with("glm-5")
+    {
+        let glm_53_plus = Regex::new(r"glm-(?:5\.[3-9]|[6-9])").unwrap().is_match(slug);
+        if glm_53_plus {
+            body["thinking"] = json!({ "type": "enabled" });
+            if !off {
+                body["reasoning_effort"] = json!(effort);
+            }
+        } else if slug.starts_with("glm-5.2") && !off {
+            body["thinking"] = json!({ "type": "enabled" });
+            body["reasoning_effort"] = json!(effort);
+        } else {
+            body["thinking"] = json!({ "type": if off { "disabled" } else { "enabled" } });
+        }
+        return;
+    }
+    if slug == "minimax-m4" && matches!(host, "api.minimax.io" | "api.minimax.cn" | "api.minimaxi.com") {
+        if matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
+            body["reasoning_effort"] = json!(effort);
+        }
+        return;
+    }
+    if host.ends_with("minimax.io")
+        || host.ends_with("minimax.cn")
+        || host.ends_with("minimaxi.com")
+        || slug.starts_with("minimax-m2")
+        || slug.starts_with("minimax-m3")
+    {
+        if slug.starts_with("minimax-m3.1") {
+            if !off {
+                body["reasoning_effort"] = json!(effort);
+            }
+        } else if slug.starts_with("minimax-m3") {
+            body["thinking"] = json!({ "type": if off { "disabled" } else { "adaptive" } });
+        }
+        return;
+    }
+    if host.ends_with("aliyuncs.com") || host.ends_with("qwencloud.com") {
+        if off {
+            body["enable_thinking"] = json!(false);
+        } else {
+            body["enable_thinking"] = json!(true);
+            if slug.starts_with("qwen3.8") || slug.starts_with("qwen4") {
+                body["reasoning_effort"] = json!(effort);
+            }
+        }
+        return;
+    }
+    if host.ends_with("mistral.ai")
+        || slug.starts_with("mistral-large-4")
+        || slug.starts_with("mistral-medium-26")
+        || slug.starts_with("mistral-medium-3")
+    {
+        if slug.starts_with("mistral-large-4") {
+            if !off {
+                body["reasoning_effort"] = json!(effort);
+            }
+        } else if slug.starts_with("mistral-medium-26") || slug.starts_with("mistral-medium-3") {
+            body["reasoning_effort"] = json!(if off { "none" } else { effort });
+        }
+        return;
+    }
+    if host.ends_with("groq.com") && (slug.starts_with("gpt-oss") || slug.starts_with("qwen3")) {
+        if off {
+            if slug.starts_with("qwen3") {
+                body["reasoning_effort"] = json!("none");
+            }
+        } else {
+            body["reasoning_effort"] = json!(effort);
+        }
+        return;
+    }
+    let google_host = host.contains("generativelanguage.googleapis.com");
+    if (google_host
+        || slug.starts_with("gemini-2.5")
+        || slug.starts_with("gemini-3")
+        || slug.starts_with("gemini-4")
+        || slug.starts_with("o1")
+        || slug.starts_with("o3")
+        || slug.starts_with("o4")
+        || slug.starts_with("gpt-5")
+        || slug.starts_with("gpt-6")
+        || slug.starts_with("grok-3-mini")
+        || slug.starts_with("grok-4")
+        || slug.starts_with("qwen3")
+        || slug.starts_with("qwen4"))
+        && !(off && google_host)
+    {
+        body["reasoning_effort"] = json!(effort);
+    }
 }
 
 pub fn build_anthropic_body(p: &CallParams<'_>) -> Value {
@@ -1183,6 +1335,9 @@ async fn send_responses(
     let mut req = client.post(&url).json(&body);
     if let Some(tok) = p.token {
         req = req.bearer_auth(tok);
+        if p.auth_mode != "chatgpt" && p.api_base.to_ascii_lowercase().contains(".openai.azure.com") {
+            req = req.header("api-key", tok);
+        }
     }
     if p.prompt_cache_key {
         if let Ok(uid) = Uuid::parse_str(p.session_id) {
@@ -1509,6 +1664,9 @@ async fn send_chat(
     let mut req = client.post(&url).json(&body);
     if let Some(tok) = p.token {
         req = req.bearer_auth(tok);
+        if p.api_base.to_ascii_lowercase().contains(".openai.azure.com") {
+            req = req.header("api-key", tok);
+        }
     }
     let mut resp = tokio::time::timeout(idle_timeout, req.send())
         .await
@@ -1521,6 +1679,9 @@ async fn send_chat(
             let mut retry_req = client.post(&url).json(&body);
             if let Some(tok) = p.token {
                 retry_req = retry_req.bearer_auth(tok);
+                if p.api_base.to_ascii_lowercase().contains(".openai.azure.com") {
+                    retry_req = retry_req.header("api-key", tok);
+                }
             }
             resp = tokio::time::timeout(idle_timeout, retry_req.send())
                 .await
@@ -1722,6 +1883,45 @@ fn normalize_chat_usage(u: &Value) -> Value {
     out
 }
 
+fn anthropic_endpoint(
+    api_base: &str,
+    model: &str,
+    accounts: Option<&Value>,
+    auth_mode: &str,
+    stream: bool,
+    body: &mut Value,
+) -> Result<(String, bool), ProviderError> {
+    let base = api_base.trim_end_matches('/');
+    if auth_mode == "google" {
+        let vertex_re = Regex::new(r"^(https?://[^/]+/v1)/projects/([^/]+)/locations/([^/]+)/?$").unwrap();
+        let Some(caps) = vertex_re.captures(base) else {
+            return Err(ProviderError::HttpStatus {
+                status: 400,
+                body: format!(
+                    r#"{{"error":{{"message":"{api_base} is not a Vertex AI address like https://aiplatform.googleapis.com/v1/projects/<project>/locations/global"}}}}"#
+                ),
+                retry_after: None,
+            });
+        };
+        let model_name = deployment(model, accounts);
+        let verb = if stream { "streamRawPredict" } else { "rawPredict" };
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("model");
+            obj.insert("anthropic_version".into(), json!("vertex-2023-10-16"));
+        }
+        return Ok((
+            format!("{}/projects/{}/locations/{}/publishers/anthropic/models/{model_name}:{verb}", &caps[1], &caps[2], &caps[3]),
+            true,
+        ));
+    }
+    let url = if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    };
+    Ok((url, false))
+}
+
 async fn send_anthropic(
     client: &reqwest::Client,
     p: &CallParams<'_>,
@@ -1730,23 +1930,22 @@ async fn send_anthropic(
     let Some(tok) = p.token.filter(|s| !s.is_empty()) else {
         return Err(ProviderError::HttpStatus {
             status: 401,
-            body: r#"{"error":{"type":"authentication_error","message":"missing ANTHROPIC_API_KEY"}}"#.into(),
+            body: r#"{"error":{"type":"authentication_error","message":"missing Anthropic API key"}}"#.into(),
             retry_after: None,
         });
     };
-    let base = p.api_base.trim_end_matches('/');
-    let url = if base.ends_with("/v1") {
-        format!("{base}/messages")
-    } else {
-        format!("{base}/v1/messages")
-    };
-    let body = build_anthropic_body(p);
+    let mut body = build_anthropic_body(p);
+    let (url, is_vertex) =
+        anthropic_endpoint(p.api_base, p.model, p.accounts, p.auth_mode, p.stream, &mut body)?;
     let mut req = client
         .post(&url)
         .header("anthropic-version", "2023-06-01")
         .header("anthropic-beta", "prompt-caching-2024-07-31");
-    if p.auth_mode == "google" {
+    let low_base = p.api_base.to_ascii_lowercase();
+    if is_vertex || low_base.contains("amazonaws.com") {
         req = req.bearer_auth(tok);
+    } else if low_base.contains(".services.ai.azure.com") {
+        req = req.header("x-api-key", tok).header("api-key", tok);
     } else {
         req = req.header("x-api-key", tok);
     }
@@ -1983,5 +2182,44 @@ mod tests {
         let back = convert_transcript(&chat, ProviderKind::Chat, ProviderKind::Responses);
         assert_eq!(back[1]["type"], "function_call");
         assert_eq!(back[2]["type"], "function_call_output");
+    }
+
+    #[test]
+    fn provider_effort_and_vertex_endpoint_match_upstream_rules() {
+        let mut glm = json!({});
+        apply_chat_effort(&mut glm, "none", "api.z.ai", "glm-5.3");
+        assert_eq!(glm["thinking"]["type"], "enabled");
+        assert!(glm.get("reasoning_effort").is_none());
+
+        let mut kimi = json!({});
+        apply_chat_effort(&mut kimi, "high", "api.moonshot.ai", "kimi-k3.1-pro");
+        assert_eq!(kimi["reasoning_effort"], "high");
+
+        let mut qwen = json!({});
+        apply_chat_effort(&mut qwen, "medium", "dashscope-intl.aliyuncs.com", "qwen3.8-max");
+        assert_eq!(qwen["enable_thinking"], true);
+        assert_eq!(qwen["reasoning_effort"], "medium");
+
+        let mut minimax = json!({});
+        apply_chat_effort(&mut minimax, "none", "api.minimax.io", "minimax-m3.1-flash");
+        assert!(minimax.get("thinking").is_none());
+
+        let mut ant_body = json!({ "model": "claude-opus-5-5", "max_tokens": 100 });
+        let (v_url, is_v) = anthropic_endpoint(
+            "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global",
+            "claude-opus-5-5",
+            None,
+            "google",
+            true,
+            &mut ant_body,
+        )
+        .unwrap();
+        assert!(is_v);
+        assert_eq!(
+            v_url,
+            "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/global/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
+        );
+        assert_eq!(ant_body["anthropic_version"], "vertex-2023-10-16");
+        assert!(ant_body.get("model").is_none());
     }
 }

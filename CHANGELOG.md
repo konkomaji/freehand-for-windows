@@ -2,6 +2,17 @@
 
 All notable changes to **Freehand for Windows** are documented here.
 
+## [0.1.7] - 2026-12-15
+
+### Fixed
+- **ChatGPT OAuth PKCE Browser Launch (`win::open_url` via Win32 `ShellExecuteW`):** Replaced `cmd.exe /C start "" <url>` in `/login`, `freehand login`, and `freehand web`. Because `cmd.exe` splits unquoted `&` query parameters, the browser previously received only `?client_id=dynamic_agent_client` (`invalid_authorize_request`) and dumped command errors onto the terminal. `ShellExecuteW` opens the full URL directly in-process with zero console leakage.
+- **Non-Blocking Cancellable Browser Sign-In & Callback Hardening:** Interactive `/login` ChatGPT OAuth now displays a non-blocking `OAuthWaiting` screen with the wrapped URL (`C` copies to clipboard, `Esc` cancels cleanly), and `wait_for_callback` guards against empty TCP preconnect sockets with a 3-second read timeout.
+- **All 22 Platforms & Providers Parity Against Official Python Build:**
+  - Full `apply_chat_effort` implementation matching `providers.py::_chat_effort` across OpenRouter, DeepSeek (native & Mistral-hosted), Moonshot Kimi (`k2.5`–`k3`), Z.ai / Zhipu GLM (`glm-5.3+` never sends `thinking: disabled`), MiniMax (`m3`/`m3.1`/`m4`), Alibaba Qwen, Mistral, Groq, Google Gemini, xAI Grok, and OpenAI.
+  - Added `fill_empty` empty `reasoning_content` handling for tool-call turns on DeepSeek/Kimi/GLM.
+  - Fixed **Vertex AI Claude** (`auth == "google"` + Anthropic) routing (`publishers/anthropic/models/<model>:streamRawPredict` + `anthropic_version: vertex-2023-10-16`), added real Google Cloud ADC OAuth token exchange (`oauth2.googleapis.com/token` + `gcloud print-access-token` fallback in `auth::google_access_token`), Bedrock bearer auth (`amazonaws.com`), Azure OpenAI/Foundry `api-key` headers, and interactive `{region}` / `{resource}` / `{project}` configuration in `/login` & `freehand login`.
+  - Added `CREATE_NO_WINDOW` to `run_shell_streamed` (`!`/`!!`) and PATH installer helpers.
+
 ## [0.1.6] - 2026-12-15
 
 ### Fixed

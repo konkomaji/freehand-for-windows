@@ -33,11 +33,13 @@ Instead of multi-tool harnesses with prescriptive planning prompts, Freehand exp
 2. **Pre-call context & compaction (`freehand-core/src/compaction.rs`):**
    - `Agent::sync_transcript_edits` detects mid-turn/between-turn edits to `transcript.json`.
    - When estimated or reported context approaches `threshold(provider, model, context_window)`, `compact_context` computes a safe cut point (`prepare`) that never splits open tool-call/result pairs, summarizes older history, archives compacted history, and replaces earlier items with `<summary>...</summary>`.
-3. **Provider transport (`freehand-core/src/providers.rs`):**
-   - Uses a shared TLS-pooled `reqwest::Client` (`auth::shared_http_client`) for HTTP/SSE across OpenAI Responses (`/responses`), Chat Completions (`/chat/completions`), and Anthropic Messages (`/v1/messages`).
-   - For eligible OpenAI GPT-6+ models over `api.openai.com` when `steerable == true`, opens a `tokio-tungstenite` WebSocket connection supporting live `response.steer` mid-turn injection and automatic HTTP SSE fallback.
-   - Emits normalized `StreamSignal` events (`TextDelta`, `ReasoningStart`, `ReasoningDelta`, `ReasoningDone`, `Completed`, `TransportFallback`) to observers.
-4. **Recovery & retries (`freehand-core/src/agent.rs`):**
+3. **Provider transport (`freehand-core/src/providers.rs` & `auth.rs`):**
+   - Uses a shared TLS-pooled `reqwest::Client` (`auth::shared_http_client`) across OpenAI Responses (`/responses`), Chat Completions (`/chat/completions`), Anthropic Messages (`/v1/messages`), Amazon Bedrock (`Bearer`), Azure OpenAI / Foundry (`api-key`), and Google Vertex AI (ADC token exchange via `oauth2.googleapis.com/token` + `gcloud print-access-token`, routing Vertex Claude to `publishers/anthropic/models/<model>:streamRawPredict`).
+   - Implements full `providers.py::_chat_effort` & `fill_empty` parity for OpenRouter, DeepSeek, Moonshot Kimi, Z.ai / Zhipu GLM (`glm-5.3+` never sends `thinking: disabled`), MiniMax, Alibaba Qwen, Mistral, Groq, Google Gemini, xAI, and OpenAI.
+   - For eligible OpenAI GPT-6+ models over `api.openai.com` when authenticated and `steerable == true`, opens a `tokio-tungstenite` WebSocket connection with live `response.steer` steering; HTTP `401`/`403` fail fast without fallback retries.
+4. **Interactive onboarding & TUI state machine (`freehand-cli/src/tui.rs`):**
+   - First-run state machine transitions automatically through `InstallToPath` (when launched from `Downloads`) -> `Trust` -> `LoginService` -> `PlaceInput` / `SecretInput` / non-blocking cancellable `OAuthWaiting` -> `Model` picker (`onboarding: true`), plus pre-flight credential checks so unauthenticated prompts open `/login` instead of triggering HTTP 401 errors.
+5. **Recovery & retries (`freehand-core/src/agent.rs`):**
    - Handles HTTP `429`/5xx retries (`retry_budget_s`, exponential backoff + jitter), forced compaction on overflow (`413` / `context_length_exceeded`), last-good transcript restore on `400`/`422`, image stripping on vision rejections, reasoning-item stripping, and empty-reply continuation checks.
-5. **Tracing & journaling (`freehand-core/src/calltrace.rs`):**
+6. **Tracing & journaling (`freehand-core/src/calltrace.rs`):**
    - Deduplicates request payloads by SHA256 into `log/trace/blobs.jsonl`, appends metadata rows into `log/trace/requests.jsonl`, and writes human/export timeline events into `log/journal.jsonl`.

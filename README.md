@@ -9,7 +9,7 @@
   <a href="https://github.com/konkomaji/freehand-for-windows/actions/workflows/ci.yml"><img alt="Windows Rust CI" src="https://img.shields.io/github/actions/workflow/status/konkomaji/freehand-for-windows/ci.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&labelColor=0B0B0C&label=Windows%20CI"></a>
   <a href="https://arxiv.org/abs/2612.02442"><img alt="arXiv:2612.02442" src="https://img.shields.io/badge/arXiv-2612.02442-FF4A4A?style=for-the-badge&logo=arxiv&logoColor=white&labelColor=0B0B0C"></a>
   <img alt="Platform: Windows x64" src="https://img.shields.io/badge/Windows-x86__64%20MSVC-0E9FD8?style=for-the-badge&logo=windows&logoColor=white&labelColor=0B0B0C">
-  <img alt="Language: Rust" src="https://img.shields.io/badge/Rust-v0.1.6-FF8A2A?style=for-the-badge&logo=rust&logoColor=white&labelColor=0B0B0C">
+  <img alt="Language: Rust" src="https://img.shields.io/badge/Rust-v0.1.7-FF8A2A?style=for-the-badge&logo=rust&logoColor=white&labelColor=0B0B0C">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-3A78FF?style=for-the-badge&labelColor=0B0B0C"></a>
 </p>
 

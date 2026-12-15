@@ -83,6 +83,50 @@ pub fn set_conhost_quick_edit(enable: bool) {
     }
 }
 
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut core::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+}
+
+/// Opens an `http://` or `https://` URL directly via Win32 `ShellExecuteW`.
+/// Never invokes `cmd.exe /C start`, so `&` query parameters stay intact and no console output leaks.
+pub fn open_url(url: &str) -> io::Result<()> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only http:// and https:// URLs can be opened in a browser",
+        ));
+    }
+    if std::env::var_os("FREEHAND_NO_BROWSER").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        return Ok(());
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let op: Vec<u16> = std::ffi::OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = std::ffi::OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if rc <= 32 {
+        Err(io::Error::other(format!("ShellExecuteW failed with code {rc}")))
+    } else {
+        Ok(())
+    }
+}
+
 /// Returns true when freehand.exe owns its own standalone console window (e.g., Explorer double-click).
 pub fn is_standalone_console() -> bool {
     let mut pids = [0u32; 2];
@@ -532,5 +576,13 @@ mod tests {
         assert_eq!(ok.exit_code, 0);
         assert!(!ok.killed_by_timeout);
         assert!(ok.truncated_output.contains("win_native_ok"));
+    }
+
+    #[test]
+    fn open_url_rejects_non_http_schemes() {
+        let err = open_url("calc.exe").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err2 = open_url("javascript:alert(1)").unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidInput);
     }
 }
