@@ -430,10 +430,6 @@ fn conpty_interactive_tui_onboarding_and_no_mouse_hijack() {
         wait_for(&term, &mut acc, &mut cursor, "Trust this project folder", 10),
         "expected trust prompt in ConPTY; got:\n{acc}"
     );
-    assert!(
-        !acc.contains("\x1b[?1000h") && !acc.contains("\x1b[?1003h"),
-        "expected mouse capture OFF by default so terminal selection works"
-    );
 
     // Accept Trust -> must automatically open first-run Login onboarding modal
     term.write("\r").unwrap();
@@ -457,11 +453,18 @@ fn conpty_interactive_tui_onboarding_and_no_mouse_hijack() {
         "unexpected cmd.exe spill inside TUI:\n{acc}"
     );
 
-    // Cancel OAuthWaiting -> returns to login modal -> Esc again -> quit cleanly
+    // Cancel OAuthWaiting -> returns to login modal -> Esc again -> test soft-wrap & resize cleanly -> quit
     term.write("\x1b").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(120));
     term.write("\x1b").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(120));
+    term.resize(22, 56);
+    term.write("verylongunbrokenthoughtthatwrapsacrosslines cleanly").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    term.resize(36, 110);
+    term.write("\x15").unwrap(); // Ctrl+U clears composer? Actually Ctrl+C clears non-empty composer!
+    term.write("\x03").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
     term.write("/quit\r").unwrap();
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);

@@ -30,7 +30,6 @@ use freehand_session::snapshots::{SnapshotError, Snapshots};
 use freehand_session::{catalog, export, hooks, session, usercommands};
 use freehand_winpty::{attachments, clipboard, inputs};
 
-use crate::brand;
 use crate::meter::{self, SlamStage};
 use crate::render::{self, CommandEntry, LogBlock};
 use crate::style::{self, Palette};
@@ -718,24 +717,20 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     let mut state = initial_state;
     let mut blocks: Vec<LogBlock> = Vec::new();
 
-    let (cols_u, _rows_u) = terminal::size().unwrap_or((100, 32));
-    let cols = cols_u as usize;
-    blocks.push(LogBlock::Banner(brand::banner_lines(
-        cols,
-        &state.cfg.model,
-        &state.cfg.reasoning_effort,
-        providers::format_name(&state.cfg.provider),
-        &cwd.to_string_lossy(),
-        &state.session_id,
-        &pal,
-    )));
+    blocks.push(LogBlock::Banner {
+        model: state.cfg.model.clone(),
+        effort: state.cfg.reasoning_effort.clone(),
+        provider: providers::format_name(&state.cfg.provider).to_string(),
+        cwd: cwd.to_string_lossy().into_owned(),
+        session_id: state.session_id.clone(),
+    });
     // Replay previous turns if resuming an existing session
     let past_timeline = export::timeline(&state.dir);
     if !past_timeline.is_empty() {
         blocks.extend(render::replay_blocks(&past_timeline, 40));
     }
 
-    let mut guard = ScreenGuard::enter(false)?;
+    let mut guard = ScreenGuard::enter(true)?;
     let mut composer = Composer::new();
     let mut file_index = inputs::FileIndex::new(cwd.clone());
     let mut history = inputs::ProjectHistory::load(&cwd);
@@ -794,7 +789,11 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     }
 
     let mut tick_phase: f64 = 0.0;
+    let mut last_anim_draw = Instant::now();
     let mut dirty = true;
+    let mut log_dirty = true;
+    let mut force_clear = true;
+    let mut prev_frame: Vec<String> = Vec::new();
     let mut cached_layout_key: (usize, bool, String, bool) = (0, false, String::new(), false);
     let mut cached_blocks_len: usize = 0;
     let mut cached_static_lines: Vec<String> = Vec::new();
@@ -803,9 +802,10 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     let mut code_snippets_cache: Vec<String> = Vec::new();
 
     'main: loop {
-        // 1) Drain async agent worker events
+        // 1) Drain async agent worker events cleanly in batch
         while let Ok(ev) = ev_rx.try_recv() {
             dirty = true;
+            log_dirty = true;
             match ev {
                 WorkerEv::Agent(aev) => match aev {
                     AgentEvent::ModelCall { model, .. } => {
@@ -1101,6 +1101,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     oauth_rx = None;
                     oauth_task = None;
                     dirty = true;
+                    log_dirty = true;
                     if matches!(modal, Some(ActiveModal::OAuthWaiting { .. })) {
                         modal = None;
                     }
@@ -1144,6 +1145,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     lines.push(line);
                     cached_blocks_len = cached_blocks_len.min(bcount.saturating_sub(1));
                     dirty = true;
+                    log_dirty = true;
                 }
             }
         }
@@ -1152,6 +1154,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                 shell_rx = None;
                 shell_exit_rx = None;
                 dirty = true;
+                log_dirty = true;
                 let bcount = blocks.len();
                 if let Some(LogBlock::ShellRun { lines, exit_code, .. }) = blocks.last_mut() {
                     *exit_code = Some(code);
@@ -1180,8 +1183,13 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
         }
 
         let cur_key = (cols, expanded, thinking_mode.clone(), pal.is_dark);
-        if dirty || cur_key != cached_layout_key || busy || slam.active {
+        if log_dirty || cur_key != cached_layout_key || blocks.len() != cached_blocks_len {
+            log_dirty = false;
+            dirty = true;
             if cur_key != cached_layout_key || blocks.len() < cached_blocks_len {
+                if cur_key.0 != cached_layout_key.0 {
+                    force_clear = true;
+                }
                 cached_layout_key = cur_key;
                 cached_blocks_len = 0;
                 cached_static_lines.clear();
@@ -1260,45 +1268,15 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                 style::reset()
             ));
         }
-        if let Some((msg, at)) = &status_flash {
-            if at.elapsed() < Duration::from_secs(3) {
-                chrome.push(format!("  {}{msg}{}", style::fg(pal.good), style::reset()));
-            }
-        }
-        if search_active {
-            let matches: Vec<usize> = all_lines
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| {
-                    !search_query.is_empty()
-                        && style::clean_text(l)
-                            .to_ascii_lowercase()
-                            .contains(&search_query.to_ascii_lowercase())
-                })
-                .map(|(i, _)| i)
-                .collect();
-            let count_info = if matches.is_empty() {
-                "0 matches".into()
-            } else {
-                format!("{}/{}", (search_match_idx % matches.len()) + 1, matches.len())
-            };
-            chrome.push(format!(
-                "  {}Ctrl+F find: {}{search_query}{}  {}({count_info} · Enter next · Esc close){}",
-                style::fg(pal.accent),
-                style::fg(pal.text),
-                style::reset(),
-                style::fg(pal.dim),
-                style::reset()
-            ));
-        }
 
         // Autocomplete popup rows (`/` slash commands or `@` files)
         let completions = current_completions(&composer, &user_cmds, &mut file_index);
+        let max_menu = (rows / 4).clamp(1, 8);
         if !completions.is_empty() && modal.is_none() {
             if popup_cursor >= completions.len() {
                 popup_cursor = 0;
             }
-            let max_show = 7usize.min(completions.len());
+            let max_show = max_menu.min(completions.len());
             let win_start = popup_cursor.saturating_sub(max_show / 2).min(completions.len().saturating_sub(max_show));
             for (rel_i, (item, desc)) in completions.iter().enumerate().skip(win_start).take(max_show) {
                 let sel = rel_i == popup_cursor;
@@ -1327,89 +1305,123 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
             }
         }
 
-        // Modal overlay or Composer box
+        // Soft-wrap composer paragraphs up to 12 visual rows (matching upstream Dimension(min=1, max=12))
+        let comp_body_w = cols.saturating_sub(4).max(10);
+        let (wrapped_comp, cur_vrow, cur_vcol) =
+            wrap_composer_lines(&composer.text, composer.cursor, comp_body_w);
+        let max_comp = (rows / 3).clamp(1, 12);
+        let comp_vis_count = wrapped_comp.len().min(max_comp);
+        let comp_win_start = if cur_vrow < max_comp {
+            0
+        } else {
+            (cur_vrow + 1).saturating_sub(max_comp)
+        }
+        .min(wrapped_comp.len().saturating_sub(comp_vis_count));
+
+        let mut search_status: Option<String> = None;
+        if search_active {
+            let matches: Vec<usize> = all_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| {
+                    !search_query.is_empty()
+                        && style::clean_text(l)
+                            .to_ascii_lowercase()
+                            .contains(&search_query.to_ascii_lowercase())
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let count_info = if matches.is_empty() {
+                if search_query.is_empty() {
+                    "type to search".into()
+                } else {
+                    "no match".into()
+                }
+            } else {
+                format!("{} of {}", (search_match_idx % matches.len()) + 1, matches.len())
+            };
+            search_status = Some(count_info);
+        }
+
+        let mut comp_top_row_offset: Option<usize> = None;
         if let Some(m) = &modal {
             chrome.extend(render_modal(m, cols, &pal));
         } else {
-            chrome.push(format!("  {}{}{}", style::fg(pal.rule), "─".repeat(cols.saturating_sub(4)), style::reset()));
-            let comp_lines: Vec<&str> = if composer.text.is_empty() {
-                vec![""]
-            } else {
-                composer.text.split('\n').collect()
-            };
-            let max_comp = 6usize;
-            let show_start = comp_lines.len().saturating_sub(max_comp);
-            for (li, l) in comp_lines.iter().enumerate().skip(show_start) {
-                let pfx = if li == 0 {
-                    if composer.vim_enabled && composer.vim_normal {
-                        "N› "
-                    } else {
-                        "› "
-                    }
-                } else {
-                    "  "
-                };
-                let body = if composer.text.is_empty() {
-                    format!(
-                        "{}Message Freehand (/help, @file, !cmd, Ctrl+V image)…{}",
-                        style::fg(pal.dim),
-                        style::reset()
-                    )
-                } else {
-                    style::clip(l, cols.saturating_sub(6))
-                };
+            let is_shell = composer.text.trim_start().starts_with('!');
+            let rule_rgb = if is_shell { pal.warn } else { pal.rule };
+            let full_rule = format!("{}{}{}", style::fg(rule_rgb), "─".repeat(cols), style::reset());
+            chrome.push(full_rule.clone());
+            if search_active {
                 chrome.push(format!(
-                    "  {}{pfx}{}{body}{}",
+                    "  {}⌕ {}search: {}{search_query}{}█",
                     style::fg(pal.accent),
+                    style::fg(pal.dim),
                     style::fg(pal.text),
-                    style::reset()
+                    style::reset(),
                 ));
+            } else {
+                comp_top_row_offset = Some(chrome.len());
+                for (vi, line) in wrapped_comp
+                    .iter()
+                    .enumerate()
+                    .skip(comp_win_start)
+                    .take(comp_vis_count)
+                {
+                    let pfx = if vi == 0 {
+                        if composer.vim_enabled && composer.vim_normal {
+                            "N› "
+                        } else if is_shell {
+                            "! "
+                        } else {
+                            "› "
+                        }
+                    } else {
+                        "  "
+                    };
+                    let body = if composer.text.is_empty() {
+                        let ph = if busy {
+                            "Write to the model; it reads this before its next step"
+                        } else {
+                            "Ask anything · / commands · @ files"
+                        };
+                        format!("{}{}{}", style::fg(pal.dim), style::clip(ph, comp_body_w), style::reset())
+                    } else {
+                        line.clone()
+                    };
+                    let pfx_color = if is_shell && vi == 0 { pal.warn } else { pal.accent };
+                    chrome.push(format!(
+                        "  {}{pfx}{}{body}{}",
+                        style::fg(pfx_color),
+                        style::fg(pal.text),
+                        style::reset()
+                    ));
+                }
             }
+            chrome.push(full_rule);
             if state.cfg.status_line {
-                let eff = if state.cfg.reasoning_effort.is_empty() {
-                    "default"
-                } else {
-                    &state.cfg.reasoning_effort
-                };
-                let bar = meter::context_bar(
-                    state.meta.last_context_tokens,
-                    state.cfg.context_window,
-                    12,
+                let flash_msg = status_flash
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
+                    .map(|(m, _)| m.as_str());
+                let foot = format_footer(
+                    cols,
+                    &state,
+                    &composer,
+                    busy,
+                    slam.active,
+                    flash_msg,
+                    search_status.as_deref(),
                     &bar_style,
                     &pal,
-                );
-                let mut badges = String::new();
-                if composer.vim_enabled {
-                    badges.push_str(if composer.vim_normal { " [VIM:N]" } else { " [VIM:I]" });
-                }
-                if !guard.mouse {
-                    badges.push_str(" [mouse off]");
-                }
-                if expanded {
-                    badges.push_str(" [expanded]");
-                }
-                let cost_str = if state.meta.cost_known {
-                    format!("${:.4}", state.meta.cost_usd)
-                } else {
-                    "cost n/a".into()
-                };
-                let foot = format!(
-                    "  {}{}{} ({eff})  {}│{}  {bar}  {}│{}  {}{cost_str}{badges}{}",
-                    style::fg(pal.accent_soft),
-                    state.cfg.model,
-                    style::reset(),
-                    style::fg(pal.rule),
-                    style::reset(),
-                    style::fg(pal.rule),
-                    style::reset(),
-                    style::fg(pal.muted),
-                    style::reset(),
                 );
                 chrome.push(foot);
             }
         }
 
-        let log_height = rows.saturating_sub(chrome.len()).max(3);
+        if chrome.len() > rows {
+            chrome.truncate(rows);
+        }
+        let log_height = rows.saturating_sub(chrome.len());
         let max_scroll = all_lines.len().saturating_sub(log_height);
         if follow_tail {
             scroll_from_bottom = 0;
@@ -1419,65 +1431,95 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
         let view_start = max_scroll.saturating_sub(scroll_from_bottom);
         let view_end = (view_start + log_height).min(all_lines.len());
 
-        // Paint full frame only when dirty or animating
-        if dirty || busy || slam.active {
+        let anim_due = (busy || slam.active) && last_anim_draw.elapsed() >= Duration::from_millis(80);
+        // Row-diff paint only when UI/stream changed or animation tick due
+        if dirty || force_clear || anim_due {
             dirty = false;
-            let mut out = io::stdout();
-            let _ = write!(out, "\x1b[?2026h");
-            let _ = queue!(out, cursor::Hide, cursor::MoveTo(0, 0));
+            last_anim_draw = Instant::now();
+
+            let sel_range = match (sel_anchor, sel_end) {
+                (Some(a), Some(b)) => Some((a.0.min(b.0), a.0.max(b.0))),
+                _ => None,
+            };
+
+            let mut frame_rows: Vec<String> = Vec::with_capacity(rows);
             for row_i in 0..log_height {
                 let line_idx = view_start + row_i;
-                let _ = queue!(out, terminal::Clear(ClearType::CurrentLine));
                 if line_idx < view_end {
                     let mut line_s = all_lines[line_idx].clone();
-                    if search_active && !search_query.is_empty() {
+                    if let Some((slo, shi)) = sel_range {
+                        if line_idx >= slo && line_idx <= shi {
+                            let plain = style::clean_text(&line_s);
+                            let padded = format!(
+                                "{plain}{}",
+                                " ".repeat(cols.saturating_sub(style::str_width(&plain)))
+                            );
+                            line_s = format!("{}{padded}{}", style::bg(pal.surface), style::reset());
+                        }
+                    } else if search_active && !search_query.is_empty() {
                         let plain = style::clean_text(&line_s);
                         if plain.to_ascii_lowercase().contains(&search_query.to_ascii_lowercase()) {
                             line_s = format!("{}{}{}", style::bg(pal.surface), line_s, style::reset());
                         }
                     }
-                    let _ = write!(out, "{line_s}");
-                }
-                let _ = write!(out, "\r\n");
-            }
-            for (ci, c_line) in chrome.iter().enumerate() {
-                let _ = queue!(out, terminal::Clear(ClearType::CurrentLine));
-                let _ = write!(out, "{c_line}");
-                if ci + 1 < chrome.len() {
-                    let _ = write!(out, "\r\n");
-                }
-            }
-            if modal.is_none() && !search_active {
-                let prefix_txt = &composer.text[..composer.cursor];
-                let cursor_row_in_buf = prefix_txt.matches('\n').count();
-                let comp_lines_total = composer.text.split('\n').count().max(1);
-                let show_start = comp_lines_total.saturating_sub(6);
-                if cursor_row_in_buf >= show_start {
-                    let vis_row_idx = cursor_row_in_buf - show_start;
-                    let line_start = prefix_txt.rfind('\n').map(|i| i + 1).unwrap_or(0);
-                    let col_off = 4 + style::str_width(&prefix_txt[line_start..]);
-                    let footer_extra = usize::from(state.cfg.status_line);
-                    let comp_top_row = log_height + chrome.len() - comp_lines_total.min(6) - footer_extra;
-                    let target_r = (comp_top_row + vis_row_idx) as u16;
-                    let target_c = (col_off.min(cols.saturating_sub(1))) as u16;
-                    let _ = queue!(out, cursor::MoveTo(target_c, target_r), cursor::Show);
+                    frame_rows.push(style::clip_ansi(&line_s, cols));
                 } else {
-                    let _ = queue!(out, cursor::Hide);
+                    frame_rows.push(String::new());
                 }
-            } else {
-                let _ = queue!(out, cursor::Hide);
+            }
+            for c_line in &chrome {
+                frame_rows.push(style::clip_ansi(c_line, cols));
+            }
+            while frame_rows.len() < rows {
+                frame_rows.push(String::new());
+            }
+
+            let mut out = io::stdout();
+            let _ = write!(out, "\x1b[?2026h");
+            let _ = queue!(out, cursor::Hide);
+            if force_clear {
+                let _ = queue!(out, terminal::Clear(ClearType::All));
+                prev_frame.clear();
+                force_clear = false;
+            }
+            for (r, row_str) in frame_rows.iter().enumerate().take(rows) {
+                if prev_frame.get(r) != Some(row_str) {
+                    let _ = queue!(
+                        out,
+                        cursor::MoveTo(0, r as u16),
+                        terminal::Clear(ClearType::UntilNewLine)
+                    );
+                    let _ = write!(out, "{row_str}");
+                }
+            }
+            prev_frame = frame_rows;
+
+            if modal.is_none() && !search_active {
+                if let Some(comp_off) = comp_top_row_offset {
+                    let comp_top_row = log_height + comp_off;
+                    if cur_vrow >= comp_win_start && cur_vrow < comp_win_start + comp_vis_count {
+                        let target_r = (comp_top_row + (cur_vrow - comp_win_start)).min(rows.saturating_sub(1)) as u16;
+                        let target_c = (4 + cur_vcol).min(cols.saturating_sub(1)) as u16;
+                        let _ = queue!(out, cursor::MoveTo(target_c, target_r), cursor::Show);
+                    }
+                }
             }
             let _ = write!(out, "\x1b[?2026l");
             let _ = out.flush();
         }
 
         // 3) Advance animation / poll keyboard & mouse events
-        let wait_ms = if busy || slam.active { 33 } else { 80 };
+        let wait_ms = if busy || slam.active { 8 } else { 50 };
         tick_phase += 0.06;
         slam.tick();
 
         if event::poll(Duration::from_millis(wait_ms))? {
             match event::read()? {
+                Event::Resize(_, _) => {
+                    dirty = true;
+                    log_dirty = true;
+                    force_clear = true;
+                }
                 Event::Paste(pasted) => {
                     dirty = true;
                     match modal.as_mut() {
@@ -1522,11 +1564,11 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             let (lo, hi) = if a.0 <= b.0 { (a.0, b.0) } else { (b.0, a.0) };
                             if hi > lo || (b.1.abs_diff(a.1) >= 2) {
                                 let picked: Vec<String> = (lo..=hi.min(all_lines.len().saturating_sub(1)))
-                                    .map(|idx| style::clean_text(&all_lines[idx]).trim_end().to_string())
+                                    .map(|idx| strip_log_gutter(&style::clean_text(&all_lines[idx])))
                                     .collect();
                                 let clip_txt = picked.join("\n");
                                 if !clip_txt.trim().is_empty() && clipboard::copy_text(&clip_txt).is_ok() {
-                                    status_flash = Some((format!("Copied {} line(s)", picked.len()), Instant::now()));
+                                    status_flash = Some((format!("Copied {} chars", clip_txt.chars().count()), Instant::now()));
                                 }
                             }
                         }
@@ -1616,6 +1658,12 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                 search_active = true;
                                 search_query.clear();
                                 search_match_idx = 0;
+                                continue;
+                            }
+                            KeyCode::Char('l') | KeyCode::Char('L') => {
+                                force_clear = true;
+                                cached_blocks_len = 0;
+                                log_dirty = true;
                                 continue;
                             }
                             KeyCode::Char('r') | KeyCode::Char('R') => {
@@ -1898,6 +1946,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             }
 
                             // Normal user message (with automatic image extraction from paths)
+                            log_dirty = true;
                             let (cleaned_txt, found_imgs, img_notes) =
                                 inputs::find_images(&raw_text, &cwd, state.cfg.image_max_bytes);
                             for n in img_notes {
@@ -3331,16 +3380,13 @@ async fn handle_modal_key(
                             if let Some(target_dir) = session::resolve_session(&chosen.value) {
                                 let _ = cmd_tx.send(WorkerCmd::OpenSession(target_dir.clone()));
                                 blocks.clear();
-                                let (cw_u, _) = terminal::size().unwrap_or((100, 32));
-                                blocks.push(LogBlock::Banner(brand::banner_lines(
-                                    cw_u as usize,
-                                    &state.cfg.model,
-                                    &state.cfg.reasoning_effort,
-                                    providers::format_name(&state.cfg.provider),
-                                    &cwd.to_string_lossy(),
-                                    &chosen.value,
-                                    pal,
-                                )));
+                                blocks.push(LogBlock::Banner {
+                                    model: state.cfg.model.clone(),
+                                    effort: state.cfg.reasoning_effort.clone(),
+                                    provider: providers::format_name(&state.cfg.provider).to_string(),
+                                    cwd: cwd.to_string_lossy().into_owned(),
+                                    session_id: chosen.value.clone(),
+                                });
                                 blocks.extend(render::replay_blocks(&export::timeline(&target_dir), 40));
                             }
                         }
@@ -3351,6 +3397,144 @@ async fn handle_modal_key(
             }
         }
     }
+}
+
+fn strip_log_gutter(line: &str) -> String {
+    let mut s = line;
+    if let Some(rest) = s.strip_prefix("  ") {
+        s = rest;
+    } else if let Some(rest) = s.strip_prefix(' ') {
+        s = rest;
+    }
+    for prefix in ["├─ ", "╰─ ", "│  ", "│ ", "› "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    s.trim_end().to_string()
+}
+
+/// Soft-wraps composer paragraphs at display column `body_w`, tracking the cursor's
+/// visual `(row, col)` so long prompts wrap onto subsequent visible lines smoothly.
+fn wrap_composer_lines(text: &str, cursor: usize, body_w: usize) -> (Vec<String>, usize, usize) {
+    let w = body_w.max(8);
+    if text.is_empty() {
+        return (vec![String::new()], 0, 0);
+    }
+    let safe_cursor = cursor.min(text.len());
+    let mut out: Vec<String> = Vec::new();
+    let mut cur_line = String::new();
+    let mut cur_w = 0usize;
+    let mut c_row = 0usize;
+    let mut c_col = 0usize;
+    let mut found_cursor = false;
+
+    for (idx, ch) in text.char_indices() {
+        if idx == safe_cursor && !found_cursor {
+            c_row = out.len();
+            c_col = cur_w;
+            found_cursor = true;
+        }
+        if ch == '\n' {
+            out.push(std::mem::take(&mut cur_line));
+            cur_w = 0;
+            continue;
+        }
+        let cw = style::char_width(ch).max(1);
+        if cur_w + cw > w && !cur_line.is_empty() {
+            out.push(std::mem::take(&mut cur_line));
+            cur_w = 0;
+            if found_cursor && c_row == out.len() - 1 && idx == safe_cursor {
+                c_row = out.len();
+                c_col = 0;
+            }
+        }
+        cur_line.push(ch);
+        cur_w += cw;
+    }
+    if !found_cursor {
+        c_row = out.len();
+        c_col = cur_w;
+    }
+    out.push(cur_line);
+    if c_col >= w && w > 0 {
+        c_col = w.saturating_sub(1);
+    }
+    (out, c_row, c_col)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_footer(
+    cols: usize,
+    state: &SharedAgentState,
+    composer: &Composer,
+    busy: bool,
+    slam_active: bool,
+    flash_msg: Option<&str>,
+    search_status: Option<&str>,
+    bar_style: &str,
+    pal: &Palette,
+) -> String {
+    let is_shell = composer.text.trim_start().starts_with('!');
+    let (hint_text, hint_color) = if let Some(srch) = search_status {
+        (format!("{srch} · Enter/n older · Esc close"), pal.accent)
+    } else if let Some(msg) = flash_msg {
+        (msg.to_string(), pal.good)
+    } else if composer.vim_enabled && composer.vim_normal {
+        ("-- NORMAL -- · i or a to type".into(), pal.accent)
+    } else if is_shell {
+        ("! shell · Enter runs command · !! private".into(), pal.warn)
+    } else if busy {
+        ("enter queues a message".into(), pal.dim)
+    } else {
+        ("? for shortcuts".into(), pal.dim)
+    };
+
+    let ctx_bar = if slam_active {
+        "            ".to_string()
+    } else {
+        meter::context_bar(
+            state.meta.last_context_tokens,
+            state.cfg.context_window,
+            12,
+            bar_style,
+            pal,
+        )
+    };
+    let cost_part = if state.meta.cost_known && state.meta.cost_usd >= 0.0001 {
+        format!("   ${:.4}", state.meta.cost_usd)
+    } else {
+        String::new()
+    };
+
+    // Match upstream tui.py `_footer`: `<model>   <hint>` on left, `context <bar>   $cost` flush right
+    let left_full = format!(
+        "  {}{}{}   {}{hint_text}{}",
+        style::fg(pal.muted),
+        state.cfg.model,
+        style::reset(),
+        style::fg(hint_color),
+        style::reset()
+    );
+    let right_full = format!(
+        "{}context {}{ctx_bar}{}{cost_part}{}  ",
+        style::fg(pal.dim),
+        style::reset(),
+        style::fg(pal.dim),
+        style::reset()
+    );
+    let lw = style::str_width(&left_full);
+    let rw = style::str_width(&right_full);
+    if lw + rw + 2 <= cols {
+        return format!("{left_full}{}{right_full}", " ".repeat(cols - lw - rw));
+    }
+    let left_model = format!("  {}{}{}", style::fg(pal.muted), state.cfg.model, style::reset());
+    let lmw = style::str_width(&left_model);
+    if lmw + rw + 2 <= cols {
+        return format!("{left_model}{}{right_full}", " ".repeat(cols - lmw - rw));
+    }
+    style::clip_ansi(&left_full, cols)
 }
 
 fn open_in_editor(path: &Path) {
@@ -3428,5 +3612,14 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn composer_soft_wraps_long_lines_and_tracks_cursor() {
+        let (lines, row, col) = wrap_composer_lines("hello world this wraps cleanly", 30, 12);
+        assert!(lines.len() >= 3, "expected soft-wrap into >= 3 rows: {lines:?}");
+        assert_eq!(row, lines.len() - 1);
+        assert!(col <= 12);
+        assert!(lines.iter().all(|l| style::str_width(l) <= 12));
     }
 }

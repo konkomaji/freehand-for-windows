@@ -41,10 +41,10 @@ Solutions for common Windows setup, terminal, proxy/TLS, shell, Git snapshot, an
 
 ---
 
-## 3. Terminal Display Issues, Mouse Selection, or Color Theme Mismatch
+## 3. Terminal Display Issues, Mouse Selection, Scrolling, or Fonts
 
-- **Selecting & copying text:** Native terminal text selection (click-and-drag copy in Windows Terminal and QuickEdit in legacy `conhost.exe`) is **enabled by default**. If you prefer in-app TUI mouse wheel scrolling and drag-to-copy, toggle it anytime with `/mouse` inside a session.
-- **Colors, contrast, or legacy `conhost.exe` glyphs:** Freehand enforces UTF-8 (`CP65001`) + Virtual Terminal processing automatically on launch and switches to an aligned 9-column ASCII emblem when legacy `conhost.exe` is detected (or renders OKLCH Braille inside Windows Terminal / WezTerm / VS Code). Run `/theme` inside a session to toggle `auto`, `dark`, or `light`.
+- **Scrolling & selecting text:** Mouse wheel scrolling (`3` lines per tick) and **visual click-and-drag highlight + auto-copy** (gutter prefixes stripped automatically) are **enabled by default**. Hold **`Shift` + drag** in Windows Terminal, or type `/mouse` inside a session, to use your terminal's own raw selection instead.
+- **Recommended Terminal & Fonts:** For crispest colors, fastest rendering, and Unicode Braille support, run inside **Windows Terminal** with **`Cascadia Mono`**, Google's **`Roboto Mono`** (or `Google Sans Mono`), or **`JetBrains Mono`**. Legacy `conhost.exe` automatically enforces UTF-8 (`CP65001`) + Virtual Terminal processing and falls back to a clean aligned ASCII emblem. Run `/theme` inside a session to switch `auto`, `dark`, or `light`.
 - **Accidentally exited / crashed while terminal stayed raw:** Run `reset` (Git Bash) or close/reopen the tab; under normal exit or `Ctrl+C`/`Ctrl+D`, `ScreenGuard` automatically restores the alternate buffer and dumps up to **5,000** lines into native scrollback.
 
 ---

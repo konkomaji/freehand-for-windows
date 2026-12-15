@@ -1,36 +1,28 @@
 # Changelog
 
 All notable changes to **Freehand for Windows** are documented here.
-
-## [0.1.7] - 2026-12-15
-
-### Fixed
-- **ChatGPT OAuth PKCE Browser Launch (`win::open_url` via Win32 `ShellExecuteW`):** Replaced `cmd.exe /C start "" <url>` in `/login`, `freehand login`, and `freehand web`. Because `cmd.exe` splits unquoted `&` query parameters, the browser previously received only `?client_id=dynamic_agent_client` (`invalid_authorize_request`) and dumped command errors onto the terminal. `ShellExecuteW` opens the full URL directly in-process with zero console leakage.
-- **Non-Blocking Cancellable Browser Sign-In & Callback Hardening:** Interactive `/login` ChatGPT OAuth now displays a non-blocking `OAuthWaiting` screen with the wrapped URL (`C` copies to clipboard, `Esc` cancels cleanly), and `wait_for_callback` guards against empty TCP preconnect sockets with a 3-second read timeout.
-- **All 22 Platforms & Providers Parity Against Official Python Build:**
-  - Full `apply_chat_effort` implementation matching `providers.py::_chat_effort` across OpenRouter, DeepSeek (native & Mistral-hosted), Moonshot Kimi (`k2.5`–`k3`), Z.ai / Zhipu GLM (`glm-5.3+` never sends `thinking: disabled`), MiniMax (`m3`/`m3.1`/`m4`), Alibaba Qwen, Mistral, Groq, Google Gemini, xAI Grok, and OpenAI.
-  - Added `fill_empty` empty `reasoning_content` handling for tool-call turns on DeepSeek/Kimi/GLM.
-  - Fixed **Vertex AI Claude** (`auth == "google"` + Anthropic) routing (`publishers/anthropic/models/<model>:streamRawPredict` + `anthropic_version: vertex-2023-10-16`), added real Google Cloud ADC OAuth token exchange (`oauth2.googleapis.com/token` + `gcloud print-access-token` fallback in `auth::google_access_token`), Bedrock bearer auth (`amazonaws.com`), Azure OpenAI/Foundry `api-key` headers, and interactive `{region}` / `{resource}` / `{project}` configuration in `/login` & `freehand login`.
-  - Added `CREATE_NO_WINDOW` to `run_shell_streamed` (`!`/`!!`) and PATH installer helpers.
-
-## [0.1.6] - 2026-12-15
-
-### Fixed
-- **First-run onboarding workflow (`Install` -> `Trust` -> `Login` -> `Model`):** Running `freehand.exe` unauthenticated or directly from `Downloads` now guides users cleanly through installing onto User `PATH`, trusting the folder, signing in via ChatGPT OAuth or API key (`Ctrl+V` / paste supported in secret prompts), and choosing a default model.
-- **Spurious `401` WebSocket fallback & accidental CLI text at prompt:** Skips WebSocket upgrade attempts when unauthenticated, maps `401`/`403` cleanly without `"WebSocket fallback to HTTP SSE"` retries, intercepts `freehand login` / `freehand install` typed into the `›` prompt to open the interactive modal, and blocks unauthenticated sends with an inline `/login` prompt.
-- **Native Windows text selection & cursor flicker:** Mouse capture is now **OFF** by default so click-drag text selection works natively in both Windows Terminal and legacy `conhost.exe` (via explicit `ENABLE_QUICK_EDIT_MODE`, `CP65001` UTF-8 setup, and `ENABLE_VIRTUAL_TERMINAL_PROCESSING`). Frame repaints wrap cursor hiding inside synchronized VT updates (`\x1b[?2026h`..`l`) and ignore idle mouse-move events.
-- **Banner alignment & console contrast:** Updated `brand.rs` to exact upstream `brand.py` Braille coordinates with automatic 9-column pure-ASCII emblem fallback in legacy `conhost.exe`, and removed raw-mode startup `OSC 11` query flashing.
-- **Self-install & SmartScreen workflow:** Added `freehand install`, `freehand uninstall`, and interactive `/install` to copy `freehand.exe` to `%LOCALAPPDATA%\Programs\Freehand\freehand.exe`, strip `Zone.Identifier` ADS, and register User `PATH`.
-
-### Added
-- Optional Authenticode code signing hooks in `.github/workflows/release.yml` (OV/EV `.pfx` via `WINDOWS_CERT_PFX` and Microsoft Azure Trusted Signing via `AZURE_*` secrets) plus Windows SmartScreen & SignPath Foundation documentation in `docs/installation.md`.
+Release numbering stays aligned with upstream [**microsoft/FreeHand**](https://github.com/microsoft/FreeHand) (`v0.1.5`); earlier Windows preview iterations (`v0.1.6`, `v0.1.7`) are marked **Beta**.
 
 ## [0.1.5] - 2026-12-15
 
-### Added
-- Complete standalone native Windows (`x86_64-pc-windows-msvc`) Rust workspace across 6 crates (`freehand-core`, `freehand-session`, `freehand-winpty`, `freehand-mcp`, `freehand-server`, `freehand-cli`).
-- Self-contained vendored `assets/` (`prompt.md`, `model-icons.json`, `model-metadata.json`, and `assets/web/`) embedded into `freehand.exe` with zero external runtime dependencies.
-- Full-screen VT interactive CLI harness (`tui.rs`, `render.rs`, `style.rs`, `brand.rs`, `meter.rs`):
-  - Sunset braille banner, `dark`/`light`/`auto` (`OSC 11` / `COLORFGBG`) themes, CJK display width wrapping, Markdown/code/diff blocks, and 5,000-line exit scrollback dump.
-  - Multiline composer with atomic `[Pasted text #N]` & `[Image #N]` tokens, `Ctrl+V` Win32 clipboard (`CF_DIB`, `BI_BITFIELDS`, `CF_HDROP`, `CF_UNICODETEXT`), `/` & `@` autocompletion, `!`/`!!` live shell runs, `Ctrl+F` search, `Ctrl+R` project history, `Ctrl+G` external editor, `Ctrl+O` expand/fold, `Alt+P`, `/vim`, `/mouse`, `Esc` interrupt, and `Esc Esc` rewind with 3-way Git merge.
-- Pooled `reqwest::Client` connection reuse, Win32 Job Object process isolation (`KILL_ON_JOB_CLOSE`), `LockFileEx` locking, NTFS retry backoff in `atomic_write`, ConPTY (`CreatePseudoConsole`), TCP+Token MCP broker, and ACP v1 image/replay support.
+### Added & Refined (Latest Stable Windows Native Release — Upstream `v0.1.5`)
+- **Responsive Resize, Soft-Wrapping Composer & Row-Diff 120Hz Rendering (`tui.rs`, `render.rs`, `style.rs`):**
+  - High-speed row-diff frame painting inside DEC synchronized updates (`\x1b[?2026h`..`l`) at 8ms active polling (120Hz responsiveness), eliminating streaming stutter and cursor jumping.
+  - Dynamic `LogBlock::Banner` reflow on terminal resize, strict ANSI-aware row clipping (`style::clip_ansi`), and `Clear(ClearType::All)` reset on `Event::Resize` / `Ctrl+L` so stretching or shrinking the terminal window never corrupts layout.
+  - Soft-wrapping multiline prompt composer (`wrap_composer_lines`, up to 12 visible rows) tracking cursor visual row/column across long lines instead of horizontal clipping.
+  - Faithful upstream `tui.py` layout: edge-to-edge divider rules, clean `"Ask anything · / commands · @ files"` placeholder, and uncluttered `<model>   ? for shortcuts` (left) + `context <bar>   $cost` (flush right) footer.
+  - Default mouse wheel scrolling + click-and-drag visual highlight + gutter-stripped clipboard copy (`Shift+Drag` in Windows Terminal or `/mouse` toggles raw terminal selection).
+- **Direct Win32 Browser OAuth (`ShellExecuteW`) & Non-Blocking PKCE (`win.rs`, `auth.rs`, `tui.rs`):**
+  - Replaced `cmd.exe /C start` across `/login`, `freehand login`, and `freehand web` with Win32 `ShellExecuteW` (`win::open_url`), preserving full `&` query strings cleanly with zero console leakage.
+  - Added non-blocking cancellable `OAuthWaiting` modal (`C` copy link, `Esc` cancel) and 3s socket timeout in `wait_for_callback` against browser TCP preconnects.
+- **Full 22-Provider Parity & Onboarding (`providers.rs`, `auth.rs`, `agent.rs`, `main.rs`):**
+  - Ported `providers.py::_chat_effort` & `fill_empty` across OpenRouter, DeepSeek, Kimi, GLM-5.3+, MiniMax, Qwen, Mistral, Groq, Gemini, xAI, and OpenAI; fixed Vertex AI ADC `oauth2.googleapis.com/token` exchange & `:streamRawPredict`; added Bedrock Bearer & Azure `api-key` headers; prevented `401`/`403` WebSocket fallback loops.
+  - Automatic first-run setup (`Install` -> `Trust` -> `Login` (`{region}`/`{resource}`/`{project}`, `Ctrl+V` keys) -> `Model`), `freehand install` (`Zone.Identifier` removal + User `PATH`), and CI Authenticode hooks (`SignPath Foundation`, `Azure Trusted Signing`, `WINDOWS_CERT_PFX`).
+- **Core Native Architecture (`freehand-core`, `freehand-session`, `freehand-winpty`, `freehand-mcp`, `freehand-server`):**
+  - Zero-dependency embedded `assets/`, Win32 Job Objects (`KILL_ON_JOB_CLOSE`), `LockFileEx`, NTFS `atomic_write`, ConPTY (`CreatePseudoConsole`), `CF_DIB`/`BI_BITFIELDS`/`CF_HDROP` clipboard, loopback TCP+Token MCP daemon, ACP v1, and 3-way Git merge snapshots.
+
+## [0.1.7] (Beta) - 2026-12-15
+- Beta milestone: Win32 `ShellExecuteW` browser dispatch, non-blocking `OAuthWaiting`, Google Vertex ADC token refresh, and 22-provider parity (consolidated into `0.1.5`).
+
+## [0.1.6] (Beta) - 2026-12-15
+- Beta milestone: First-run onboarding, `freehand install`, aligned banner, synchronized VT framing, and CI Authenticode signing hooks (consolidated into `0.1.5`).

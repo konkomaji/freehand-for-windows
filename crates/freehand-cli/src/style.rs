@@ -244,6 +244,61 @@ pub fn clip(s: &str, max_w: usize) -> String {
     out
 }
 
+/// Truncates an ANSI-styled line so its visible width is strictly `<= max_w` terminal columns
+/// (appending `\x1b[0m` if clipped mid-escape), preventing wrap corruption on terminal resize.
+pub fn clip_ansi(s: &str, max_w: usize) -> String {
+    if str_width(s) <= max_w {
+        return s.to_string();
+    }
+    if max_w == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut used = 0usize;
+    let mut chars = s.chars().peekable();
+    let mut saw_esc = false;
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            saw_esc = true;
+            out.push(c);
+            match chars.peek() {
+                Some('[') => {
+                    out.push(chars.next().unwrap());
+                    for nc in chars.by_ref() {
+                        out.push(nc);
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    out.push(chars.next().unwrap());
+                    let mut prev_esc = false;
+                    for nc in chars.by_ref() {
+                        out.push(nc);
+                        if nc == '\x07' || (prev_esc && nc == '\\') {
+                            break;
+                        }
+                        prev_esc = nc == '\x1b';
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let cw = char_width(c);
+        if used + cw > max_w {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    if saw_esc {
+        out.push_str("\x1b[0m");
+    }
+    out
+}
+
 /// Wraps plain text across `width` display columns, preferring word boundaries and supporting CJK chars.
 pub fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     let w = width.max(8);
@@ -331,5 +386,6 @@ mod tests {
         assert_eq!(str_width("\x1b[32mab\x1b[0m中"), 4);
         let wrapped = wrap_plain("hello world example", 10);
         assert_eq!(wrapped, vec!["hello", "world", "example"]);
+        assert_eq!(str_width(&clip_ansi("\x1b[36mhello world\x1b[0m", 5)), 5);
     }
 }

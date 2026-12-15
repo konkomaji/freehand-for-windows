@@ -7,20 +7,20 @@ This guide covers installing and setting up **Freehand for Windows** (`freehand.
 ## Option 1: Download Prebuilt Binary (GitHub Releases — Recommended)
 
 1. Go to the [GitHub Releases](https://github.com/konkomaji/freehand-for-windows/releases) page.
-2. Download `freehand-v0.1.7-x86_64-pc-windows-msvc.zip` (and optionally `freehand-v0.1.7-x86_64-pc-windows-msvc.zip.sha256`).
+2. Download `freehand-v0.1.5-x86_64-pc-windows-msvc.zip` (and optionally `freehand-v0.1.5-x86_64-pc-windows-msvc.zip.sha256`).
 3. **Unblock the downloaded file** before extracting so Windows Defender SmartScreen clears the Internet Zone mark cleanly:
 
 ```powershell
-Unblock-File .\freehand-v0.1.7-x86_64-pc-windows-msvc.zip
-Get-FileHash .\freehand-v0.1.7-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Get-Content .\freehand-v0.1.7-x86_64-pc-windows-msvc.zip.sha256
+Unblock-File .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip
+Get-FileHash .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-Content .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip.sha256
 ```
 
 4. **One-step install onto `PATH`:** Either extract and run `.\freehand.exe install`, or double-click `freehand.exe` in `Downloads` and choose **"Yes, install & add to PATH"** in the first-run prompt (copies `freehand.exe` to `%LOCALAPPDATA%\Programs\Freehand\`, clears `Zone.Identifier`, and adds it to your User `PATH`). Manual PowerShell install also works:
 
 ```powershell
 New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Programs\Freehand" | Out-Null
-Expand-Archive .\freehand-v0.1.7-x86_64-pc-windows-msvc.zip -DestinationPath "$env:LOCALAPPDATA\Programs\Freehand" -Force
+Expand-Archive .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip -DestinationPath "$env:LOCALAPPDATA\Programs\Freehand" -Force
 Unblock-File "$env:LOCALAPPDATA\Programs\Freehand\freehand.exe"
 $cur = [Environment]::GetEnvironmentVariable("Path", "User")
 $binDir = "$env:LOCALAPPDATA\Programs\Freehand"

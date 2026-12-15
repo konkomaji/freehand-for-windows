@@ -99,7 +99,36 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, 'beta') }}
+          make_latest: ${{ !contains(github.ref_name, 'beta') }}
           files: |
             dist/freehand-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip
             dist/freehand-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip.sha256
             target/release/freehand.exe
+
+      - name: Mark earlier Beta iterations as pre-release cleanly
+        if: ${{ !contains(github.ref_name, 'beta') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $hdr = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+            "User-Agent" = "freehand-release-ci"
+          }
+          foreach ($tag in @("v0.1.6", "v0.1.7")) {
+            try {
+              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag" -Headers $hdr
+              if (-not $rel.prerelease) {
+                $body = @{
+                  prerelease = $true
+                  name = "$tag (Beta)"
+                } | ConvertTo-Json
+                Invoke-RestMethod -Method Patch -Uri "https://api.github.com/repos/${{ github.repository }}/releases/$($rel.id)" -Headers $hdr -Body $body -ContentType "application/json" | Out-Null
+                Write-Host "Marked $tag as Beta (prerelease=true)."
+              }
+            } catch {
+              Write-Host "Skipping $tag`: $($_.Exception.Message)"
+            }
+          }

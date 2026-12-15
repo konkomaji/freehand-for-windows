@@ -8,7 +8,13 @@ use crate::style::{self, Palette};
 
 #[derive(Debug, Clone)]
 pub enum LogBlock {
-    Banner(Vec<String>),
+    Banner {
+        model: String,
+        effort: String,
+        provider: String,
+        cwd: String,
+        session_id: String,
+    },
     User {
         text: String,
         images: usize,
@@ -170,10 +176,17 @@ pub fn render_block(
 ) -> Vec<String> {
     let inner_w = cols.saturating_sub(4).max(20);
     match block {
-        LogBlock::Banner(lines) => {
+        LogBlock::Banner {
+            model,
+            effort,
+            provider,
+            cwd,
+            session_id,
+        } => {
+            let lines = crate::brand::banner_lines(cols, model, effort, provider, cwd, session_id, pal);
             let mut v = Vec::with_capacity(lines.len() + 2);
             v.push(String::new());
-            v.extend(lines.iter().cloned());
+            v.extend(lines);
             v.push(String::new());
             v
         }
