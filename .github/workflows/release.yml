@@ -24,13 +24,30 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked -p freehand-cli
 
-      # Optional Authenticode signing (skip gracefully until maintainer configures secrets):
+      # Optional Authenticode signing (skips gracefully until maintainer configures secrets):
       # - OV/EV PFX certificate: set WINDOWS_CERT_PFX (base64 .pfx) & WINDOWS_CERT_PASSWORD
       # - Azure Trusted Signing: set AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET,
       #   AZURE_TRUSTED_SIGNING_ENDPOINT, AZURE_CODE_SIGNING_ACCOUNT_NAME, AZURE_CERT_PROFILE_NAME
       # - SignPath Foundation: connect freehand-for-windows in SignPath dashboard for OSS signing
+      - name: Detect Authenticode signing configuration
+        id: sign_cfg
+        shell: pwsh
+        env:
+          HAS_PFX: ${{ secrets.WINDOWS_CERT_PFX != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
+          HAS_AZURE: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CODE_SIGNING_ACCOUNT_NAME != '' }}
+        run: |
+          $mode = if ($env:HAS_PFX -eq 'true') {
+            'pfx'
+          } elseif ($env:HAS_AZURE -eq 'true') {
+            'azure'
+          } else {
+            'none'
+          }
+          "mode=$mode" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Authenticode signing mode: $mode"
+
       - name: Sign release binary with OV/EV PFX certificate (if configured)
-        if: ${{ secrets.WINDOWS_CERT_PFX != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
+        if: steps.sign_cfg.outputs.mode == 'pfx'
         shell: pwsh
         env:
           WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
@@ -51,7 +68,7 @@ jobs:
           }
 
       - name: Sign release binary with Microsoft Azure Trusted Signing (if configured)
-        if: ${{ secrets.WINDOWS_CERT_PFX == '' && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CODE_SIGNING_ACCOUNT_NAME != '' }}
+        if: steps.sign_cfg.outputs.mode == 'azure'
         uses: azure/trusted-signing-action@v0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
