@@ -210,6 +210,7 @@ impl Store {
         self.load()
             .api_keys
             .into_iter()
+            .map(|(k, v)| (k, v.trim().to_string()))
             .filter(|(_, v)| !v.is_empty())
             .collect()
     }
@@ -230,7 +231,8 @@ impl Store {
         let changed = match value {
             None => data.api_keys.remove(name).is_some(),
             Some(v) => {
-                data.api_keys.insert(name.to_string(), v.to_string());
+                // A pasted key often carries a trailing newline or space, which is not a valid header value.
+                data.api_keys.insert(name.to_string(), v.trim().to_string());
                 true
             }
         };
@@ -732,15 +734,24 @@ pub fn error_code(body: &str) -> Option<String> {
         if let Some(eo) = err.as_object() {
             return eo
                 .get("code")
+                .filter(|c| !c.is_null())
                 .or_else(|| eo.get("type"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+                .and_then(code_text);
         }
         if let Some(s) = err.as_str() {
             return Some(s.to_string());
         }
     }
-    obj.get("code").and_then(Value::as_str).map(ToOwned::to_owned)
+    obj.get("code").and_then(code_text)
+}
+
+/// An error code is usually a string, but some gateways send a number (`"code": 429`).
+fn code_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
 }
 
 /// Checks for Windows gcloud Application Default Credentials (`%APPDATA%\gcloud\application_default_credentials.json`).
@@ -916,5 +927,24 @@ mod tests {
     fn error_code_extracts_nested_and_flat_errors() {
         assert_eq!(error_code(r#"{"error":{"code":"invalid_grant"}}"#).as_deref(), Some("invalid_grant"));
         assert_eq!(error_code(r#"{"error":"access_denied"}"#).as_deref(), Some("access_denied"));
+    }
+
+    #[test]
+    fn error_code_accepts_a_numeric_code() {
+        assert_eq!(error_code(r#"{"error":{"code":429,"message":"slow down"}}"#).as_deref(), Some("429"));
+        assert_eq!(error_code(r#"{"error":{"code":"rate_limit_exceeded"}}"#).as_deref(), Some("rate_limit_exceeded"));
+        assert_eq!(error_code(r#"{"code":503}"#).as_deref(), Some("503"));
+        assert_eq!(
+            error_code(r#"{"error":{"code":null,"type":"overloaded_error"}}"#).as_deref(),
+            Some("overloaded_error")
+        );
+    }
+
+    #[test]
+    fn a_stored_api_key_is_trimmed() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        assert!(store.set_api_key("OPENAI_API_KEY", Some("sk-test-123\r\n")).unwrap());
+        assert_eq!(store.api_keys().get("OPENAI_API_KEY").map(String::as_str), Some("sk-test-123"));
     }
 }
