@@ -1690,8 +1690,13 @@ impl Agent {
                 return Ok(final_text);
             }
             if let Some(cap) = self.cfg.max_cost_usd {
-                if self.meta.cost_usd >= cap {
-                    let summary = format!("max_cost_usd={cap} reached");
+                // With no known price the running total stays at zero, so the cap would never trigger; stop instead.
+                if !self.meta.cost_known || self.meta.cost_usd >= cap {
+                    let summary = if self.meta.cost_known {
+                        format!("max_cost_usd={cap} reached")
+                    } else {
+                        format!("max_cost_usd={cap} is set but the cost of this model is unknown")
+                    };
                     self.meta.status = "stopped_max_cost".into();
                     self.meta.finish_summary = Some(summary.clone());
                     let _ = self.save_meta();
@@ -2436,5 +2441,17 @@ mod tests {
 
         let nf = agent.failure_text(Some(404), None, "model does not exist", 0.0);
         assert!(nf.contains("/model"));
+    }
+
+    #[tokio::test]
+    async fn a_cost_cap_stops_the_run_when_the_model_price_is_unknown() {
+        let dir = tempdir().unwrap();
+        let mut agent = Agent::open(dir.path()).unwrap();
+        agent.cfg.max_cost_usd = Some(1.0);
+        agent.meta.cost_known = false;
+        // The cap is checked before any model call, so this needs no network.
+        agent.run_turn("hi", &[]).await.unwrap();
+        assert_eq!(agent.meta.status, "stopped_max_cost");
+        assert!(agent.meta.finish_summary.unwrap().contains("unknown"));
     }
 }
