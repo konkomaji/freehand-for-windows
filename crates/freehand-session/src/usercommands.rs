@@ -49,6 +49,7 @@ pub fn command_dirs(cwd: &Path, project: bool) -> Vec<PathBuf> {
 }
 
 fn without_front_matter(text: &str) -> String {
+    let text = session::strip_bom(text);
     let lines: Vec<&str> = text.lines().collect();
     if lines.first().map(|l| l.trim()) == Some("---") {
         for (i, line) in lines.iter().enumerate().skip(1) {

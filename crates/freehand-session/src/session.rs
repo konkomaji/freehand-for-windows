@@ -204,8 +204,14 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
     (!raw.is_empty()).then(|| PathBuf::from(raw))
 }
 
+/// Drops a leading UTF-8 byte-order mark; Windows editors add one, and `trim()` does not treat it as whitespace.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 pub fn front_matter(text: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
+    let text = strip_bom(text);
     let lines: Vec<&str> = text.lines().collect();
     if lines.first().map(|l| l.trim()) != Some("---") {
         return out;
@@ -1077,5 +1083,14 @@ mod tests {
         assert!(xml.starts_with("<context>\n<environment>"));
         assert!(xml.contains("</environment>"));
         assert!(xml.trim_end().ends_with("</context>"));
+    }
+
+    #[test]
+    fn front_matter_survives_a_utf8_bom() {
+        let text = "\u{feff}---\nname: demo\ndescription: A skill\n---\nbody";
+        let fm = front_matter(text);
+        assert_eq!(fm.get("name").map(String::as_str), Some("demo"));
+        assert_eq!(fm.get("description").map(String::as_str), Some("A skill"));
+        assert_eq!(strip_bom("plain"), "plain");
     }
 }
