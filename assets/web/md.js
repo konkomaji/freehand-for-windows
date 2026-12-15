@@ -840,6 +840,13 @@ function inline(source) {
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
 }
 
+// A code block ends at a line made only of the opening fence's character, at least as long as the opening fence. A
+// line such as "```python" inside the block opens nothing and closes nothing, so it is code.
+function closesFence(line, open) {
+  const t = line.trim();
+  return t.length >= open.length && [...t].every((ch) => ch === open[0]);
+}
+
 function markdown(source) {
   const lines = String(source).replace(/\r\n?/g, "\n").split("\n");
   const out = [];
@@ -885,7 +892,7 @@ function markdown(source) {
     if (fence) {
       flush();
       const body = [];
-      for (i++; i < lines.length && !lines[i].trim().startsWith(fence[1]); i++) body.push(lines[i]);
+      for (i++; i < lines.length && !closesFence(lines[i], fence[1]); i++) body.push(lines[i]);
       out.push(codeBlock(body.join("\n"), fence[2]));
     } else if (display && display.html) {
       flush();
@@ -927,7 +934,7 @@ function markdown(source) {
           const inner = lines[i].match(/^(\s*)(```+|~~~+)\s*([\w+#.-]*)/);
           if (inner) {                                // a code block in an item, indented with it
             const body = [];
-            for (i++; i < lines.length && !lines[i].trim().startsWith(inner[2]); i++) {
+            for (i++; i < lines.length && !closesFence(lines[i], inner[2]); i++) {
               body.push(lines[i].startsWith(inner[1]) ? lines[i].slice(inner[1].length) : lines[i].trimStart());
             }
             html += codeBlock(body.join("\n"), inner[3]);
