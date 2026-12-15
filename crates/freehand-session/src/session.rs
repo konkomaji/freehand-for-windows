@@ -609,7 +609,7 @@ pub struct SessionInfo {
 fn new_session_id() -> String {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let mut rnd = [0u8; 3];
-    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut rnd);
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut rnd);
     format!("{stamp}-{}", hex::encode(rnd))
 }
 

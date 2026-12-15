@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use rand::Rng;
+use rand::RngExt;
 use regex::Regex;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -2336,7 +2336,7 @@ enum CallError {
 }
 
 fn jitter_delay(attempt: u32) -> f64 {
-    let jit: f64 = rand::thread_rng().gen_range(0.9..=1.1);
+    let jit: f64 = rand::rng().random_range(0.9..=1.1);
     (RETRY_DELAY_S * 2f64.powi(attempt.min(32) as i32) * jit).min(60.0)
 }
 
