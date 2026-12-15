@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rand::RngCore;
+use rand::Rng;
 use reqwest::{Certificate, Client};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -71,7 +71,7 @@ pub fn b64url(bytes: &[u8]) -> String {
 
 pub fn random_urlsafe(len: usize) -> String {
     let mut buf = vec![0u8; len];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand::rng().fill_bytes(&mut buf);
     b64url(&buf)
 }
 

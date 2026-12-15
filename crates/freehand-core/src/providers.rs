@@ -1633,7 +1633,7 @@ async fn send_responses_ws(
         obj.insert("type".into(), json!("response.create"));
     }
     write
-        .send(WsMessage::Text(create.to_string()))
+        .send(WsMessage::Text(create.to_string().into()))
         .await
         .map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
 
@@ -1661,7 +1661,7 @@ async fn send_responses_ws(
                     "previous_response_id": resp_id,
                     "input": msg
                 });
-                if write.send(WsMessage::Text(steer.to_string())).await.is_ok() {
+                if write.send(WsMessage::Text(steer.to_string().into())).await.is_ok() {
                     accepted.push(msg);
                 }
             }
@@ -1677,7 +1677,7 @@ async fn send_responses_ws(
             }
             if last_ping.elapsed() >= Duration::from_secs(25) {
                 last_ping = tokio::time::Instant::now();
-                let _ = write.send(WsMessage::Ping(Vec::new())).await;
+                let _ = write.send(WsMessage::Ping(Vec::new().into())).await;
             }
             continue;
         };
