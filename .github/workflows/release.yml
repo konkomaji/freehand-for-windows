@@ -106,7 +106,7 @@ jobs:
             dist/freehand-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip.sha256
             target/release/freehand.exe
 
-      - name: Mark earlier Beta iterations as pre-release cleanly
+      - name: Mark earlier preview releases as unnumbered Beta pre-releases cleanly
         if: ${{ !contains(github.ref_name, 'beta') }}
         shell: pwsh
         env:
@@ -117,18 +117,28 @@ jobs:
             Accept = "application/vnd.github+json"
             "User-Agent" = "freehand-release-ci"
           }
-          foreach ($tag in @("v0.1.6", "v0.1.7")) {
-            try {
-              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag" -Headers $hdr
-              if (-not $rel.prerelease) {
-                $body = @{
-                  prerelease = $true
-                  name = "$tag (Beta)"
-                } | ConvertTo-Json
-                Invoke-RestMethod -Method Patch -Uri "https://api.github.com/repos/${{ github.repository }}/releases/$($rel.id)" -Headers $hdr -Body $body -ContentType "application/json" | Out-Null
-                Write-Host "Marked $tag as Beta (prerelease=true)."
+          $legacy = @(
+            @{ oldTag = "v0.1.6"; newTag = "beta-1"; title = "Windows Preview (Beta 1)" },
+            @{ oldTag = "v0.1.7"; newTag = "beta-2"; title = "Windows Preview (Beta 2)" }
+          )
+          $allRels = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases" -Headers $hdr
+          foreach ($item in $legacy) {
+            $rel = $allRels | Where-Object { $_.tag_name -eq $item.oldTag -or $_.tag_name -eq $item.newTag } | Select-Object -First 1
+            if ($null -ne $rel) {
+              $body = @{
+                tag_name = $item.newTag
+                name = $item.title
+                prerelease = $true
+              } | ConvertTo-Json
+              Invoke-RestMethod -Method Patch -Uri "https://api.github.com/repos/${{ github.repository }}/releases/$($rel.id)" -Headers $hdr -Body $body -ContentType "application/json" | Out-Null
+              Write-Host "Updated release $($rel.id) -> $($item.title) [$($item.newTag)] (Beta)."
+              if ($rel.tag_name -eq $item.oldTag) {
+                try {
+                  Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/${{ github.repository }}/git/refs/tags/$($item.oldTag)" -Headers $hdr | Out-Null
+                  Write-Host "Deleted old numbered tag $($item.oldTag)."
+                } catch {
+                  Write-Host "Tag $($item.oldTag) cleanup skipped: $($_.Exception.Message)"
+                }
               }
-            } catch {
-              Write-Host "Skipping $tag`: $($_.Exception.Message)"
             }
           }

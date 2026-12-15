@@ -1,7 +1,7 @@
 # Changelog
 
 All notable changes to **Freehand for Windows** are documented here.
-Release numbering stays aligned with upstream [**microsoft/FreeHand**](https://github.com/microsoft/FreeHand) (`v0.1.5`); earlier Windows preview iterations (`v0.1.6`, `v0.1.7`) are marked **Beta**.
+Release numbering stays aligned with upstream [**microsoft/FreeHand**](https://github.com/microsoft/FreeHand) (`v0.1.5`); earlier Windows preview iterations are archived as **Beta** pre-releases (`beta-1`, `beta-2`).
 
 ## [0.1.5] - 2026-12-15
 
@@ -21,8 +21,8 @@ Release numbering stays aligned with upstream [**microsoft/FreeHand**](https://g
 - **Core Native Architecture (`freehand-core`, `freehand-session`, `freehand-winpty`, `freehand-mcp`, `freehand-server`):**
   - Zero-dependency embedded `assets/`, Win32 Job Objects (`KILL_ON_JOB_CLOSE`), `LockFileEx`, NTFS `atomic_write`, ConPTY (`CreatePseudoConsole`), `CF_DIB`/`BI_BITFIELDS`/`CF_HDROP` clipboard, loopback TCP+Token MCP daemon, ACP v1, and 3-way Git merge snapshots.
 
-## [0.1.7] (Beta) - 2026-12-15
-- Beta milestone: Win32 `ShellExecuteW` browser dispatch, non-blocking `OAuthWaiting`, Google Vertex ADC token refresh, and 22-provider parity (consolidated into `0.1.5`).
+## Windows Preview (Beta 2) - 2026-12-15
+- Beta pre-release: Win32 `ShellExecuteW` browser dispatch, non-blocking `OAuthWaiting`, Google Vertex ADC token refresh, and 22-provider parity (consolidated into `0.1.5`).
 
-## [0.1.6] (Beta) - 2026-12-15
-- Beta milestone: First-run onboarding, `freehand install`, aligned banner, synchronized VT framing, and CI Authenticode signing hooks (consolidated into `0.1.5`).
+## Windows Preview (Beta 1) - 2026-12-15
+- Beta pre-release: First-run onboarding, `freehand install`, aligned banner, synchronized VT framing, and CI Authenticode signing hooks (consolidated into `0.1.5`).
