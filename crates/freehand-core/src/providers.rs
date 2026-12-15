@@ -79,29 +79,47 @@ impl ProviderKind {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ProviderError {
-    #[error("HTTP {status}: {body}")]
     HttpStatus {
         status: u16,
         body: String,
         retry_after: Option<f64>,
     },
-    #[error("{code:?}: {body}")]
     StreamFailure {
         code: Option<String>,
         body: String,
         retry_after: Option<f64>,
     },
-    #[error("stream interrupted: {0}")]
     StreamInterrupted(String),
-    #[error("stream stalled: {0}")]
     StreamStalled(String),
-    #[error("network error: {0}")]
     Network(String),
-    #[error("cancelled")]
     Cancelled,
 }
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus { status, body, .. } => {
+                let msg = crate::agent::error_detail(body);
+                write!(f, "HTTP {status}: {msg}")
+            }
+            Self::StreamFailure { code, body, .. } => {
+                let msg = crate::agent::error_detail(body);
+                match code.as_deref().filter(|c| !c.is_empty()) {
+                    Some(c) => write!(f, "{msg} ({c})"),
+                    None => write!(f, "{msg}"),
+                }
+            }
+            Self::StreamInterrupted(s) => write!(f, "stream interrupted: {s}"),
+            Self::StreamStalled(s) => write!(f, "stream stalled: {s}"),
+            Self::Network(s) => write!(f, "network error: {s}"),
+            Self::Cancelled => write!(f, "cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
 
 #[derive(Debug, Clone)]
 pub struct ToolCallRequest {
@@ -1293,8 +1311,22 @@ pub async fn send_model_call(p: &CallParams<'_>) -> Result<NormalizedResponse, P
     }
 }
 
-fn should_use_ws(p: &CallParams<'_>) -> bool {
-    if !p.steerable || p.ws_disabled {
+fn proxy_or_custom_ca_configured() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "SSL_CERT_FILE",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+fn should_use_ws_with_proxy(p: &CallParams<'_>, has_proxy_or_ca: bool) -> bool {
+    if !p.steerable || p.ws_disabled || has_proxy_or_ca {
         return false;
     }
     if p.auth_mode != "none" && p.token.is_none() {
@@ -1309,6 +1341,33 @@ fn should_use_ws(p: &CallParams<'_>) -> bool {
     host == "api.openai.com" && re.is_match(&slug)
 }
 
+fn should_use_ws(p: &CallParams<'_>) -> bool {
+    should_use_ws_with_proxy(p, proxy_or_custom_ca_configured())
+}
+
+fn is_ws_transport_fallback_err(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Network(_) | ProviderError::StreamInterrupted(_) | ProviderError::StreamStalled(_) => true,
+        ProviderError::HttpStatus { status, .. } => matches!(status, 403 | 404 | 405 | 426 | 501 | 502),
+        ProviderError::StreamFailure { .. } | ProviderError::Cancelled => false,
+    }
+}
+
+fn brief_transport_reason(err: &ProviderError) -> String {
+    match err {
+        ProviderError::HttpStatus { status, .. } => format!("WebSocket upgrade HTTP {status}"),
+        ProviderError::StreamStalled(_) => "WebSocket stream stalled".into(),
+        ProviderError::StreamInterrupted(msg) | ProviderError::Network(msg) => {
+            if msg.contains("Connection reset") {
+                "connection reset".into()
+            } else {
+                msg.chars().take(120).collect()
+            }
+        }
+        _ => err.to_string(),
+    }
+}
+
 async fn send_responses(
     client: &reqwest::Client,
     p: &CallParams<'_>,
@@ -1316,16 +1375,18 @@ async fn send_responses(
 ) -> Result<NormalizedResponse, ProviderError> {
     let body = build_responses_body(p);
     let url = format!("{}/responses", p.api_base.trim_end_matches('/'));
+    let mut ws_fell_back = false;
 
     if should_use_ws(p) {
         match send_responses_ws(&url, p, &body, idle_timeout).await {
             Ok(res) => return Ok(res),
-            Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
-            Err(e @ ProviderError::HttpStatus { status: 401 | 403, .. }) => return Err(e),
+            Err(e) if !is_ws_transport_fallback_err(&e) => return Err(e),
             Err(e) => {
+                ws_fell_back = true;
+                let reason = brief_transport_reason(&e);
                 if let Some(cb) = &p.on_stream {
                     cb(StreamSignal::TransportFallback(format!(
-                        "WebSocket fallback to HTTP SSE ({e})"
+                        "Switched to HTTP SSE streaming ({reason})"
                     )));
                 }
             }
@@ -1385,14 +1446,20 @@ async fn send_responses(
                 if data.trim() == "[DONE]" {
                     break;
                 }
-                if let Some(done) = handle_responses_event(&data, &mut items, p.on_stream.as_ref())? {
+                if let Some(mut done) = handle_responses_event(&data, &mut items, p.on_stream.as_ref())? {
+                    if ws_fell_back {
+                        done.transport = "http-fallback";
+                    }
                     return Ok(done);
                 }
             }
         }
         if let Some((_, data)) = sse.finish() {
             if data.trim() != "[DONE]" {
-                if let Some(done) = handle_responses_event(&data, &mut items, p.on_stream.as_ref())? {
+                if let Some(mut done) = handle_responses_event(&data, &mut items, p.on_stream.as_ref())? {
+                    if ws_fell_back {
+                        done.transport = "http-fallback";
+                    }
                     return Ok(done);
                 }
             }
@@ -1425,7 +1492,7 @@ async fn send_responses(
             incomplete_details: val.get("incomplete_details").filter(|v| !v.is_null()).cloned(),
             refusal: val.get("refusal").filter(|v| !v.is_null()).cloned(),
             steered_consumed: Vec::new(),
-            transport: "http",
+            transport: if ws_fell_back { "http-fallback" } else { "http" },
         })
     }
 }
@@ -1534,6 +1601,14 @@ async fn send_responses_ws(
             req.headers_mut().insert(HeaderName::from_static("authorization"), hv);
         }
     }
+    if p.prompt_cache_key {
+        let sid_str = Uuid::parse_str(p.session_id)
+            .map(|u| u.to_string())
+            .unwrap_or_else(|_| p.session_id.to_string());
+        if let Ok(hv) = HeaderValue::from_str(&sid_str) {
+            req.headers_mut().insert(HeaderName::from_static("session_id"), hv);
+        }
+    }
 
     let (ws_stream, _) = tokio_tungstenite::connect_async(req)
         .await
@@ -1568,6 +1643,7 @@ async fn send_responses_ws(
     let mut consumed: Vec<String> = Vec::new();
     let mut accepted: Vec<String> = Vec::new();
     let mut last_frame = tokio::time::Instant::now();
+    let mut last_ping = tokio::time::Instant::now();
 
     loop {
         if p.cancel.load(Ordering::SeqCst) {
@@ -1598,6 +1674,10 @@ async fn send_responses_ws(
         let Some(next) = maybe_frame else {
             if last_frame.elapsed() >= idle_timeout {
                 return Err(ProviderError::StreamStalled("WebSocket stream stalled".into()));
+            }
+            if last_ping.elapsed() >= Duration::from_secs(25) {
+                last_ping = tokio::time::Instant::now();
+                let _ = write.send(WsMessage::Ping(Vec::new())).await;
             }
             continue;
         };
@@ -2221,5 +2301,66 @@ mod tests {
         );
         assert_eq!(ant_body["anthropic_version"], "vertex-2023-10-16");
         assert!(ant_body.get("model").is_none());
+    }
+
+    #[test]
+    fn should_use_ws_skips_when_proxy_or_ca_present() {
+        let cancel = AtomicBool::new(false);
+        let base_params = CallParams {
+            kind: ProviderKind::Responses,
+            model: "gpt-6-astra",
+            api_base: "https://api.openai.com/v1",
+            token: Some("sk-test"),
+            auth_mode: "bearer",
+            is_chatgpt_plan: false,
+            session_id: "s1",
+            prompt: "",
+            items: &[],
+            tools: &[],
+            stream: true,
+            prompt_cache_key: true,
+            reasoning_effort: "high",
+            reasoning_summary: None,
+            service_tier: None,
+            max_output_tokens: None,
+            parallel_tool_calls: true,
+            accounts: None,
+            send_reasoning: None,
+            request_extra: None,
+            stream_idle_timeout_ms: 300_000,
+            steerable: true,
+            ws_disabled: false,
+            on_stream: None,
+            cancel: Arc::new(cancel),
+            steer_rx: None,
+        };
+        assert!(should_use_ws_with_proxy(&base_params, false));
+        assert!(!should_use_ws_with_proxy(&base_params, true));
+    }
+
+    #[test]
+    fn ws_fallback_never_masks_stream_failure_or_client_api_errors() {
+        let quota_err = ProviderError::StreamFailure {
+            code: Some("subscription_sharing_usage_limit_exceeded".into()),
+            body: r#"{"error":{"message":"Usage limit reached"}}"#.into(),
+            retry_after: None,
+        };
+        assert!(!is_ws_transport_fallback_err(&quota_err));
+        assert!(!quota_err.to_string().contains("Some("));
+        assert!(quota_err.to_string().contains("Usage limit reached"));
+
+        assert!(!is_ws_transport_fallback_err(&ProviderError::HttpStatus {
+            status: 401,
+            body: "unauthorized".into(),
+            retry_after: None,
+        }));
+        assert!(!is_ws_transport_fallback_err(&ProviderError::HttpStatus {
+            status: 429,
+            body: "rate limit".into(),
+            retry_after: None,
+        }));
+        assert!(is_ws_transport_fallback_err(&ProviderError::StreamInterrupted(
+            "Connection reset without closing handshake".into()
+        )));
     }
 }

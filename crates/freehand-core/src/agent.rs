@@ -1362,8 +1362,65 @@ impl Agent {
         } else {
             String::new()
         };
+        if let Some(code_str) = code.filter(|c| !c.is_empty()) {
+            match code_str {
+                c if c.starts_with("subscription_sharing_") => {
+                    return format!(
+                        "Usage limit reached on your ChatGPT plan (manage: {}, or switch to an API key with `/login`): {detail}",
+                        auth::USAGE_URL
+                    );
+                }
+                "insufficient_quota" | "quota_exceeded" | "billing_hard_limit_reached" | "usage_limit_reached" => {
+                    return format!(
+                        "{host} billing/quota limit reached ({code_str}): {detail} Add credit or switch providers with `/login`."
+                    );
+                }
+                "invalid_api_key" | "authentication_error" => {
+                    return format!(
+                        "{host} rejected your API credentials ({code_str}): {detail} Run `/login` to update credentials."
+                    );
+                }
+                "permission_error"
+                | "chatpass_v2_scope_not_authorized"
+                | "chatpass_v2_invalid_authorization_context" => {
+                    return format!("{host} denied permission ({code_str}): {detail}");
+                }
+                "model_not_found" => {
+                    return format!(
+                        "{host} could not find model `{}`: {detail} Choose another model with `/model`.",
+                        self.cfg.model
+                    );
+                }
+                "context_length_exceeded" => {
+                    return format!(
+                        "{host} context window exceeded: {detail} Compact history or start a `/new` session."
+                    );
+                }
+                "content_policy_violation" => {
+                    return format!("{host} blocked the request due to content policy: {detail}");
+                }
+                "invalid_request_error" if status.is_none() => {
+                    return format!("{host} rejected the request: {detail}");
+                }
+                _ => {}
+            }
+        }
         match status {
-            None | Some(0) => format!("No answer from {host}{retried}: {detail}"),
+            None if code.is_some() => format!(
+                "{host} reported an API error ({}){retried}: {detail}",
+                code.unwrap_or("")
+            ),
+            None | Some(0) => {
+                let tls_hint = if detail.to_ascii_lowercase().contains("certificate")
+                    || detail.to_ascii_lowercase().contains("tls")
+                    || detail.to_ascii_lowercase().contains("unknownissuer")
+                {
+                    " (if behind a corporate proxy, set SSL_CERT_FILE to your root CA PEM)"
+                } else {
+                    ""
+                };
+                format!("Connection error talking to {host}{retried}: {detail}{tls_hint}")
+            }
             Some(401) if !chatgpt && env.is_empty() => format!(
                 "{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that holds the key with --api-key-env."
             ),
@@ -1379,9 +1436,6 @@ impl Agent {
                 )
             }
             Some(402) => format!("{host} says the account has no credit or quota left (HTTP 402): {detail}"),
-            Some(_) if code == Some("insufficient_quota") => {
-                format!("{host} says the account has no credit or quota left: {detail}")
-            }
             Some(403) => format!("{host} refused the request (HTTP 403): {detail}"),
             Some(404) => format!(
                 "{host} does not know the model {} or the address (HTTP 404): {detail} Pick another model with /model, or check api_base.",
@@ -2030,6 +2084,9 @@ impl Agent {
             let t0 = Instant::now();
             match providers::send_model_call(&params).await {
                 Ok(resp) => {
+                    if resp.transport == "http-fallback" {
+                        self.ws_disabled = true;
+                    }
                     let lat = t0.elapsed().as_secs_f64();
                     let _ = self.trace.record_call(
                         auth::now_epoch(),
@@ -2353,5 +2410,31 @@ mod tests {
             "input[3].content: unknown variant"
         ));
         assert!(!rejects_transcript_edit(Some(422), None, "unrelated error"));
+    }
+
+    #[test]
+    fn failure_text_formats_all_stream_http_and_tls_errors_cleanly() {
+        let dir = tempdir().unwrap();
+        let agent = Agent::open(dir.path()).unwrap();
+
+        let quota = agent.failure_text(
+            None,
+            Some("subscription_sharing_usage_limit_exceeded"),
+            r#"{"error":{"message":"Subscription sharing limit reached"}}"#,
+            0.0,
+        );
+        assert!(quota.contains("Usage limit reached on your ChatGPT plan"));
+        assert!(quota.contains("/login"));
+
+        let tls = agent.failure_text(
+            Some(0),
+            None,
+            "invalid peer certificate: UnknownIssuer",
+            1.2,
+        );
+        assert!(tls.contains("SSL_CERT_FILE"));
+
+        let nf = agent.failure_text(Some(404), None, "model does not exist", 0.0);
+        assert!(nf.contains("/model"));
     }
 }

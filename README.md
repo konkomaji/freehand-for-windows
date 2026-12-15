@@ -81,15 +81,16 @@ This port faithfully preserves the minimal prompt, single `bash` tool schema, se
 ### 1. ReAct Agent Runtime (`freehand-core`)
 - **Single-tool discipline:** Identical `bash` tool specification (`assets/prompt.md` + `tool_specs`), preferring Git Bash / MSYS2 with seamless fallback to `pwsh.exe`, `powershell.exe`, or `cmd.exe`.
 - **Self-managed memory & recovery:** `{"items": [...]}` transcripts tracked by SHA256; preserves in-flight items during mid-turn edits; restores `.state/transcript.last_good.json` on HTTP `400`/`422`; recovers from vision rejections (`strip_images`), incompatible reasoning blocks (`strip_reasoning`), and context overflow via forced compaction.
-- **Pooled Streaming & WebSocket Steering:** Shared HTTP/2 + TLS `reqwest::Client` (`SSL_CERT_FILE` support for corporate proxies) across OpenAI Responses, Chat Completions, and Anthropic Messages—plus WebSocket `response.steer` mid-turn interruption/steering with automatic HTTP SSE fallback.
+- **Pooled Streaming, WebSocket Steering & Clean Error Recovery:** Shared HTTP/2 + TLS `reqwest::Client` (`SSL_CERT_FILE` + proxy support) across OpenAI Responses, Chat Completions, Anthropic Messages, Bedrock, Azure, and Google Vertex AI (`oauth2.googleapis.com` ADC exchange + `:streamRawPredict`). Eligible GPT-6+ OpenAI calls use WebSocket `response.steer` (`25s` pings + `session_id` caching), automatically route through pooled HTTP/2 SSE behind proxies, disable WS permanently per session on transport drops (`http-fallback`), and short-circuit quota/`401`/`403`/`429`/`StreamFailure` API errors with clear actionable diagnostics.
 
 ### 2. Full-Screen Native VT Terminal Harness (`freehand-cli`)
-- **Alternate Screen + Scrollback Preservation:** Renders at up to 30/60 fps with dirty-frame skipping and block-level render caching; restores normal terminal buffer and dumps up to **5,000** lines into Windows Terminal / ConPTY scrollback upon exit.
-- **Rich Visual Widgets:** Theme-adaptive `auto` / `dark` / `light` palettes (`COLORFGBG` + `OSC 11` detection), CJK display-width wrapping, Markdown headings/fenced code/tables/blockquotes, shaded unified `/diff` blocks, collapsible tool groups (`Ctrl+O`), and OKLCH shimmer + eighth-cell context bar.
-- **Multiline Composer & Native Workflows:**
-  - `Ctrl+V` pastes Windows clipboard screenshots (`CF_DIB` / `BI_BITFIELDS`), Explorer-copied images (`CF_HDROP`), or text; large pastes collapse into atomic `[Pasted text #N +L lines]` tokens.
-  - `@` workspace file completion (`git ls-files` indexed `FileIndex`), `/` fuzzy slash-command & custom command palette, `!cmd` (share output) / `!!cmd` (local-only) live streamed shell runs.
-  - `Ctrl+F` viewport search, `Ctrl+R` project-first prompt history, `Ctrl+G` external editor (`$VISUAL`/`$EDITOR`/`notepad.exe`), `Alt+P` quick model picker, `/vim` Vi composer mode, `/mouse` drag-to-copy toggle, `Esc` interrupt, and `Esc Esc` rewind with 3-way `git merge-file` restore.
+- **120Hz Row-Diff Rendering & Resize Safety:** Paints only changed lines inside DEC synchronized updates (`\x1b[?2026h`..`l`) with zero-lag batch stdin event draining, ANSI-safe width clipping, dynamic banner reflow on terminal resize/stretch, and up to **5,000** lines preserved in native scrollback on exit.
+- **Faithful Upstream Layout & Visual Polish:** Theme-adaptive `auto` / `dark` / `light` palettes (`COLORFGBG`), CJK display-width wrapping, Markdown headings/fenced code/tables/blockquotes, shaded `/diff` blocks, collapsible tool groups (`Ctrl+O`), uncluttered left/right footer (`<model>   ? for shortcuts` and `context <bar>   $cost`), and OKLCH sunset Braille (Windows Terminal) with crisp ASCII fallback (`conhost.exe`).
+- **Soft-Wrapping Composer, Wheel Scroll & One-Step Onboarding:**
+  - Automatically soft-wraps long prompts across up to 12 visible rows while tracking cursor position smoothly.
+  - Mouse wheel scroll and click-and-drag visual highlight copy (gutter-stripped) enabled out of the box (`Shift+Drag` in Windows Terminal or `/mouse` toggles raw terminal selection).
+  - First-run onboarding wizard (`freehand install` onto User `PATH` with `Zone.Identifier` cleanup -> folder trust -> non-blocking cancellable Win32 `ShellExecuteW` ChatGPT OAuth or any of 22 API key presets -> model picker).
+  - `Ctrl+V` pastes clipboard screenshots (`CF_DIB` / `BI_BITFIELDS`), Explorer-copied images (`CF_HDROP`), or text; `@` workspace files, `/` fuzzy slash commands, `!cmd` / `!!cmd` live shell runs, `Ctrl+F` search, `Ctrl+R` history, `Ctrl+G` editor, `Alt+P` model picker, `/vim`, `Esc` interrupt, and `Esc Esc` 3-way Git rewind.
 
 ### 3. Sessions, Snapshots, MCP, ACP & Web UI
 - **22 Built-in Provider Presets & Gateways:** OpenAI, Anthropic, OpenRouter, Gemini, DeepSeek, Kimi, Qwen, Z.ai, Zhipu, MiniMax, xAI, Groq, Mistral, AWS Bedrock, Azure OpenAI / Foundry Claude, Google Vertex AI, plus `gateway` prefix routing.
@@ -105,6 +106,18 @@ This port faithfully preserves the minimal prompt, single `bash` tool schema, se
 - **Windows 10 or Windows 11 (`x86_64`)**
 - **[Git for Windows](https://git-scm.com/downloads/win)** (`bash.exe` + `git.exe`)
 - **[Rust toolchain](https://rustup.rs/)** (`x86_64-pc-windows-msvc`)
+
+### Install Prebuilt Binary (`v0.1.5`)
+
+Download `freehand-v0.1.5-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/konkomaji/freehand-for-windows/releases), unblock it in PowerShell so SmartScreen clears the Internet mark, and run the built-in installer:
+
+```powershell
+Unblock-File .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip
+Expand-Archive .\freehand-v0.1.5-x86_64-pc-windows-msvc.zip -DestinationPath . -Force
+.\freehand.exe install
+```
+
+Open a new **Windows Terminal** window (`Cascadia Mono`, Google `Roboto Mono`, or `JetBrains Mono` recommended) and run `freehand`. See the [Installation Guide](docs/installation.md#code-signing-for-maintainers-eliminating-smartscreen-permanently) for SmartScreen & Authenticode code-signing setup.
 
 ### Build from Source
 

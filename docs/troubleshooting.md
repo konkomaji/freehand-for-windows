@@ -73,6 +73,10 @@ Solutions for common Windows setup, terminal, proxy/TLS, shell, Git snapshot, an
 - **Windows Defender SmartScreen (`Unknown publisher`):** Run `Unblock-File .\freehand.exe` in PowerShell (or click **More info -> Run anyway**), then run `.\freehand.exe install` to move it to `%LOCALAPPDATA%\Programs\Freehand` and add it to User `PATH`. See the [Installation Guide](installation.md#windows-defender-smartscreen-unknown-publisher) for code-signing details.
 - **HTTP 401 (`Missing API key` / `Not signed in`):**
   Inside an interactive session, type `/login` (with a leading `/`, **not** `freehand login`) to open the sign-in / API-key menu (`Ctrl+V` pastes directly into the key prompt). From PowerShell, run `freehand login` or `freehand check --live`. Saved keys live exclusively under `%FREEHAND_HOME%\auth.json`.
+- **WebSocket connection resets / TLS fallback behind corporate proxies (`Connection reset without closing handshake`):**
+  Freehand automatically bypasses direct WebSockets whenever `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` or `SSL_CERT_FILE` is set so requests go directly over pooled HTTP/2 SSE (`reqwest`), and disables WebSockets for the remainder of the session on any transport reset while resetting partial stream fragments cleanly.
+- **ChatGPT subscription usage limit (`subscription_sharing_usage_limit_exceeded` / `insufficient_quota`):**
+  Stream and HTTP error codes short-circuit immediately without WebSocket fallback or useless retries; visit [chatgpt.com/settings/usage](https://chatgpt.com/settings/usage) or run `/login` to switch to your own API key provider.
 - **HTTP 400/422 after editing `transcript.json`:**
   Freehand automatically restores `.state\transcript.last_good.json`, notifies the model, and continues. Inspect `%FREEHAND_HOME%\sessions\<id>\log\trace\` via `freehand trace --verify` and `freehand trace --request N`.
 - **Switching models / effort mismatch (`effort` HTTP 400):**

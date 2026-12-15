@@ -851,7 +851,9 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             }
                         }
                         StreamSignal::TransportFallback(msg) => {
-                            blocks.push(LogBlock::Note { text: msg, warn: true });
+                            streaming_text.clear();
+                            log_dirty = true;
+                            blocks.push(LogBlock::Note { text: msg, warn: false });
                         }
                         _ => {}
                     },
@@ -1508,13 +1510,19 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
             let _ = out.flush();
         }
 
-        // 3) Advance animation / poll keyboard & mouse events
-        let wait_ms = if busy || slam.active { 8 } else { 50 };
+        // 3) Advance animation / batch-drain all queued keyboard, mouse & resize events
+        let wait_ms = if busy || slam.active { 8 } else { 20 };
         tick_phase += 0.06;
         slam.tick();
 
         if event::poll(Duration::from_millis(wait_ms))? {
-            match event::read()? {
+            let mut drained = 0usize;
+            loop {
+                if drained > 0 && (drained >= 64 || !event::poll(Duration::ZERO)?) {
+                    break;
+                }
+                drained += 1;
+                match event::read()? {
                 Event::Resize(_, _) => {
                     dirty = true;
                     log_dirty = true;
@@ -2017,6 +2025,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     }
                 }
                 _ => {}
+            }
             }
         }
     }
