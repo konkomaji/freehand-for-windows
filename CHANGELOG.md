@@ -3,6 +3,29 @@
 All notable changes to **Freehand for Windows** are documented here.
 Release numbering stays aligned with upstream [**microsoft/FreeHand**](https://github.com/microsoft/FreeHand) (`v0.1.5`); earlier Windows preview iterations are archived as **Beta** pre-releases (`beta-1`, `beta-2`).
 
+## [Unreleased]
+
+Changes on `main` since the v0.1.5 release.
+
+### Fixed
+- `max_turns` and `max_cost_usd` in `config.json` now apply to new sessions.
+- A run with a cost limit stops if the model's price is unknown. Before, the limit was ignored.
+- Numeric error codes from gateways are recognised, so rate limits are retried.
+- Spaces and line breaks around stored API keys are removed.
+- Skills and commands saved with a UTF-8 byte-order mark load correctly.
+- Combining marks stay with their letter when the composer wraps.
+- In the web files, a code block closes only on a matching bare fence.
+
+### Changed
+- Updated `base64`, `crossterm`, `dirs`, `rand`, `rusqlite`, `sha2`, `tokio-tungstenite` and `windows-sys`.
+- CI runs the web Markdown test and uses newer GitHub Actions.
+
+### Documentation
+- Rewrote every guide against the source code, and added a
+  [comparison with upstream](docs/upstream-comparison.md) that lists known problems.
+- The 0.1.5 notes below are kept as published. Some of their claims were wrong. Requests use HTTP/1.1, not HTTP/2. The
+  web interface does not work. The "120Hz" figure is how often keys are read, not how often the screen is drawn.
+
 ## [0.1.5] - 2026-12-15
 
 ### Added & Refined (Latest Stable Windows Native Release — Upstream `v0.1.5`)

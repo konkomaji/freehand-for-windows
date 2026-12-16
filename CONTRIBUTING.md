@@ -1,25 +1,24 @@
-# Contributing to Freehand for Windows
+# Contributing
 
-Thank you for helping improve **Freehand for Windows**!
+Issues and pull requests are welcome. [Known problems](docs/upstream-comparison.md#known-problems) is a good place to
+find work.
 
-## Development Setup
-
-- **OS:** Windows 10/11 (`x86_64-pc-windows-msvc`)
-- **Toolchain:** Rust stable (`rustup` / `cargo`), Git for Windows (`bash.exe` + `git.exe`)
-
-Run checks locally before opening a pull request:
+## Before you open a pull request
 
 ```powershell
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --release -p freehand-cli
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+node --test tests/web/md_fence.test.js
 ```
 
-## Guidelines
+Setup and code layout are in the [Developer guide](docs/development.md).
 
-1. **Preserve the Bitter Lesson design:** Do not add hardcoded planning modes, multi-tool bloat, forced compaction heuristics that override the model unnecessarily, or hidden confirmation prompts (`AGENTS.md` / paper `arXiv:2612.02442`).
-2. **Win32 resource hygiene:** Always wrap OS handles (`HANDLE`, `HPCON`) in RAII guards, use Win32 `FileLock` (`LockFileEx`) around persistent state mutations, and isolate child process trees inside Job Objects (`KILL_ON_JOB_CLOSE`).
-3. **Never leak secrets:** Never log, commit, or embed credentials, OAuth tokens, or `%USERPROFILE%\.freehand\auth.json` contents in tests or fixtures.
-4. **Add tests for every behavior change:** All model/API tests must use offline local mocks (never call live paid APIs from unit/integration tests).
+## Rules
 
-See [docs/development.md](docs/development.md) for the full developer guide.
+1. **Keep the design small.** Do not add plan modes, extra model tools or approval prompts. The model decides how to
+   work.
+2. **Test changes in behaviour.** Tests use local mock servers and never call a real API.
+3. **Release Win32 handles** through a type that frees them on drop.
+4. **Never commit secrets**, including `auth.json` and real tokens in test data.
+5. **Keep the docs true.** If behaviour changes, update the guide that describes it. Do not document what the code does
+   not do.

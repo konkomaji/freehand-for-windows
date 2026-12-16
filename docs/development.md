@@ -1,58 +1,76 @@
-# Developer Guide
+# Developer guide
 
-## Prerequisites
+## Requirements
 
-- Windows 10/11 (`x86_64`)
-- Rust toolchain targeting `x86_64-pc-windows-msvc`
-- Git for Windows (`git.exe` + `bash.exe`)
+- Windows 10 or 11, x64
+- Rust with the `x86_64-pc-windows-msvc` target. CI uses 1.96.0.
+- Visual Studio C++ Build Tools
+- Git for Windows
+- Node.js, only for the web test
 
-> Note: All Rust dependencies are pinned cleanly in `Cargo.lock`. Embedded static files live inside `assets/` so building requires no parent directories or Python installation.
-
----
-
-## Common Commands
+## Commands
 
 ```powershell
-# Lint entire workspace with strict warnings-as-errors
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Run all unit tests + native Windows integration tests (ConPTY, Win32 locks, Job Objects, mock SSE/ACP)
-cargo test --workspace
-
-# Run a single crate or targeted integration test quickly
-cargo test -p freehand-core
-cargo test -p freehand-cli --test integration
-
-# Build optimized single-file release executable -> target\release\freehand.exe
-cargo build --release -p freehand-cli
+cargo clippy --workspace --locked --all-targets -- -D warnings
+cargo test --workspace --locked
+node --test tests/web/md_fence.test.js
+cargo build --release --locked -p freehand-cli      # target\release\freehand.exe
 ```
 
-If dependencies are already cached locally (e.g. CI cache or air-gapped build), add `--offline` to any `cargo` command.
+CI runs the same four commands, then starts the program with `--version`, `doctor` and `status`.
 
----
+For a faster loop, test one crate or the integration file:
 
-## Inspecting Session Artifacts & Traces
+```powershell
+cargo test -p freehand-core
+cargo test -p freehand-cli --test integration
+```
 
-Every session writes inspectable artifacts to `%FREEHAND_HOME%\sessions\<id>\`:
+## Where things live
 
-- `transcript.json`: Exact items array (`{"items": [...]}`) sent to/received from model APIs.
-- `.state/transcript.last_good.json`: Last accepted payload used for automatic `400`/`422` rollback.
-- `log/trace/blobs.jsonl` & `requests.jsonl`: SHA256-deduplicated full HTTP payloads + per-call timings (`freehand trace <id> --request 1` / `freehand trace <id> --verify`).
-- `log/journal.jsonl`: Structured turn/tool/compaction/edit/rewind timeline used by `freehand sessions export` and `--resume` replay.
-- `log/outputs/*.txt`: Full untruncated stdout+stderr captures from `bash` tool runs.
+| To change | Look in |
+| :--- | :--- |
+| Turn loop, retries, limits, prices (`lookup_pricing`) | `crates/freehand-core/src/agent.rs` |
+| Wire formats and stream parsing | `crates/freehand-core/src/providers.rs` |
+| Sign-in, keys, HTTP client | `crates/freehand-core/src/auth.rs` |
+| Service presets, which settings a new session copies | `services()`, `config_from_settings()` in `crates/freehand-session/src/session.rs` |
+| Flags and subcommands | `crates/freehand-cli/src/main.rs` |
+| Slash commands and keys | `crates/freehand-cli/src/tui.rs` |
+| Drawing and themes | `render.rs`, `style.rs`, `brand.rs` and `meter.rs` beside it |
+| HTTP routes | `crates/freehand-server/src/server.rs` |
+| Prompt, model data, web files | `assets/`, compiled into the program |
 
----
+A new session copies only the keys that `config_from_settings()` names. Add new settings there, or `config.json` will
+ignore them.
 
-## Adding Providers, Models, or CLI Commands
+## Testing against a throwaway home
 
-1. **Model Pricing & Windows:** Update `lookup_pricing` in `crates/freehand-core/src/agent.rs` and `context_window` / `services()` in `crates/freehand-session/src/session.rs`, or refresh embedded `assets/model-metadata.json`.
-2. **Provider Wire Protocols:** Add or adjust payload translators in `crates/freehand-core/src/providers.rs` (`convert_transcript`, `pair_calls`, SSE parsers) and add round-trip unit tests.
-3. **Interactive TUI:** Rendering widgets live in `crates/freehand-cli/src/render.rs`, `style.rs`, `brand.rs`, and `meter.rs`; input handling and modals live in `crates/freehand-cli/src/tui.rs`. All rendering should respect `style::clean_text` (no unescaped ANSI injection from untrusted tool output) and update `cached_blocks_len` only when blocks mutate.
+```powershell
+$env:FREEHAND_HOME = "$env:TEMP\freehand-test"
+cargo run -p freehand-cli -- doctor
+```
 
----
+## Rules
 
-## Testing Policy
+- Tests never call a real model API. Use a loopback `TcpListener`, as `crates/freehand-cli/tests/integration.rs` does.
+- A change in behaviour comes with a test.
+- Wrap Win32 handles in a type that releases them on drop.
+- Clean untrusted text with `style::clean_text` before drawing it.
+- Never commit keys, tokens or `auth.json`.
+- If behaviour changes, update the matching guide and [Comparison with upstream](upstream-comparison.md).
 
-- Never call real external LLM APIs from tests. Use loopback `TcpListener` HTTP/SSE or JSON-RPC harnesses (see `crates/freehand-cli/tests/integration.rs`).
-- Never store API keys or `%FREEHAND_HOME%\auth.json` fixtures in git.
-- Ensure any new Win32 handle wrapper implements `Drop` cleanly (`CloseHandle` / `ClosePseudoConsole` / `TerminateJobObject`).
+## Releasing
+
+1. Set `version` in `Cargo.toml` and run a build so `Cargo.lock` follows. The program reads its version from there.
+2. Update `CHANGELOG.md` and the download names in `README.md` and `docs/installation.md`.
+3. Push a tag that starts with `v`.
+
+`.github/workflows/release.yml` builds the program, signs it if signing secrets exist, and publishes the zip, its SHA256
+file and `freehand.exe`. The release workflow does not run the tests, so check that CI passed first.
+
+| Signing method | Repository secrets |
+| :--- | :--- |
+| Certificate file | `WINDOWS_CERT_PFX` (base64), `WINDOWS_CERT_PASSWORD` |
+| Azure Trusted Signing | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TRUSTED_SIGNING_ENDPOINT`, `AZURE_CODE_SIGNING_ACCOUNT_NAME`, `AZURE_CERT_PROFILE_NAME` |
+
+Without these secrets the release is unsigned. The workflow has no SignPath step.
