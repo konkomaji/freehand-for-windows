@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection};
@@ -23,13 +23,54 @@ pub struct WorkbenchError {
 }
 
 impl WorkbenchError {
-    pub fn bad(msg: impl Into<String>) -> Self {
+    pub fn new(msg: impl Into<String>, status: u16) -> Self {
         Self {
             message: msg.into(),
-            code: "bad_request".into(),
-            status: 400,
+            code: "workbench".into(),
+            status,
         }
     }
+
+    pub fn bad(msg: impl Into<String>) -> Self {
+        Self::new(msg, 400)
+    }
+}
+
+/// The folder of one trashed session. The id comes from the page, so anything but the plain name of a direct child
+/// holding a session is refused: an empty id would name the whole trash, and `..` the user's Freehand folder.
+fn trash_entry(home: &Path, data: &Value) -> Result<(String, PathBuf), WorkbenchError> {
+    let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+    // Windows drops trailing dots, so `x.` would open `x`.
+    let plain = id.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) && !id.ends_with('.');
+    if id.is_empty() || !plain {
+        return Err(WorkbenchError::bad("Invalid trash entry."));
+    }
+    let path = home.join("trash").join(id);
+    let linked = fs::symlink_metadata(&path).map_or(true, |m| m.file_type().is_symlink());
+    if linked || !path.join("session.json").is_file() {
+        return Err(WorkbenchError::bad("Not a session."));
+    }
+    Ok((id.to_string(), path))
+}
+
+fn restore(home: &Path, data: &Value) -> Result<Value, WorkbenchError> {
+    let (id, source) = trash_entry(home, data)?;
+    let target = home.join("sessions").join(&id);
+    if target.exists() {
+        return Err(WorkbenchError::new("A session already has this name; nothing was overwritten.", 409));
+    }
+    fs::rename(&source, &target).map_err(|e| WorkbenchError::new(e.to_string(), 409))?;
+    let _ = fs::remove_file(target.join(".state").join("trashed_at"));
+    Ok(json!({ "id": id }))
+}
+
+fn purge(home: &Path, data: &Value) -> Result<Value, WorkbenchError> {
+    let (id, path) = trash_entry(home, data)?;
+    if data.get("confirm").and_then(Value::as_str) != Some(id.as_str()) {
+        return Err(WorkbenchError::bad("Type the session ID to permanently delete it."));
+    }
+    fs::remove_dir_all(&path).map_err(|e| WorkbenchError::new(e.to_string(), 409))?;
+    Ok(json!({ "ok": true }))
 }
 
 pub struct StateStore {
@@ -193,7 +234,7 @@ impl Workbench {
                 }
                 Ok(json!({ "items": items }))
             }
-            _ => Ok(json!({})),
+            _ => Err(WorkbenchError::new("Not found.", 404)),
         }
     }
 
@@ -285,25 +326,9 @@ impl Workbench {
                 let _ = std::process::Command::new("explorer.exe").arg(&cwd).spawn();
                 Ok(json!({ "ok": true }))
             }
-            "restore" => {
-                let id = data.get("id").and_then(Value::as_str).unwrap_or("");
-                let src = win::home_dir().join("trash").join(id);
-                let dst = session::sessions_dir().join(id);
-                if src.is_dir() && !dst.exists() {
-                    let _ = fs::remove_file(src.join(".state").join("trashed_at"));
-                    fs::rename(&src, &dst).map_err(|e| WorkbenchError::bad(e.to_string()))?;
-                }
-                Ok(json!({ "ok": true }))
-            }
-            "purge" => {
-                let id = data.get("id").and_then(Value::as_str).unwrap_or("");
-                let src = win::home_dir().join("trash").join(id);
-                if src.is_dir() {
-                    fs::remove_dir_all(&src).map_err(|e| WorkbenchError::bad(e.to_string()))?;
-                }
-                Ok(json!({ "ok": true }))
-            }
-            _ => Ok(json!({ "ok": true })),
+            "restore" => restore(&win::home_dir(), data),
+            "purge" => purge(&win::home_dir(), data),
+            _ => Err(WorkbenchError::new("Not found.", 404)),
         }
     }
 }
@@ -311,6 +336,57 @@ impl Workbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn home_with_trash(id: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        for d in ["sessions/live", &format!("trash/{id}/.state")] {
+            fs::create_dir_all(home.path().join(d)).unwrap();
+        }
+        fs::write(home.path().join("sessions/live/session.json"), "{}").unwrap();
+        fs::write(home.path().join(format!("trash/{id}/session.json")), "{}").unwrap();
+        // what `..` and an empty id would reach must not pass for a session by accident
+        fs::write(home.path().join("session.json"), "{}").unwrap();
+        fs::write(home.path().join("trash/session.json"), "{}").unwrap();
+        home
+    }
+
+    #[test]
+    fn trash_ids_outside_the_trash_are_refused_and_nothing_moves() {
+        let home = home_with_trash("20260101-000000-abcdef");
+        for id in ["", ".", "..", "...", "../sessions/live", "..\\sessions\\live", "C:\\", "C:", "a/b", "missing",
+            "20260101-000000-abcdef.", "20260101-000000-abcdef "] {
+            let data = json!({ "id": id, "confirm": id });
+            assert!(purge(home.path(), &data).is_err(), "purge accepted {id:?}");
+            assert!(restore(home.path(), &data).is_err(), "restore accepted {id:?}");
+        }
+        assert!(purge(home.path(), &json!({})).is_err());
+        assert!(purge(home.path(), &json!({ "id": 5, "confirm": 5 })).is_err());
+        assert!(home.path().join("sessions/live/session.json").is_file());
+        assert!(home.path().join("trash/20260101-000000-abcdef/session.json").is_file());
+    }
+
+    #[test]
+    fn purge_needs_the_id_typed_and_restore_never_overwrites() {
+        let home = home_with_trash("gone");
+        assert!(purge(home.path(), &json!({ "id": "gone" })).is_err());
+        assert!(purge(home.path(), &json!({ "id": "gone", "confirm": "other" })).is_err());
+        fs::create_dir_all(home.path().join("sessions/gone")).unwrap();
+        assert_eq!(restore(home.path(), &json!({ "id": "gone" })).unwrap_err().status, 409);
+        fs::remove_dir(home.path().join("sessions/gone")).unwrap();
+        assert_eq!(restore(home.path(), &json!({ "id": "gone" })).unwrap(), json!({ "id": "gone" }));
+        assert!(home.path().join("sessions/gone/session.json").is_file());
+
+        let home = home_with_trash("gone");
+        purge(home.path(), &json!({ "id": "gone", "confirm": "gone" })).unwrap();
+        assert!(!home.path().join("trash/gone").exists());
+    }
+
+    #[test]
+    fn unknown_actions_are_errors() {
+        let wb = Workbench::new(PathBuf::from("."));
+        assert_eq!(wb.post("no-such-action", &json!({})).unwrap_err().status, 404);
+        assert_eq!(wb.get("no-such-action", &HashMap::new()).unwrap_err().status, 404);
+    }
 
     #[test]
     fn sqlite_workbench_state_persists_and_deletes_keys() {

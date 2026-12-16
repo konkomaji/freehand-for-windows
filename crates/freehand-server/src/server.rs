@@ -330,7 +330,7 @@ async fn api_workbench_get(
     hub.workbench
         .get(&action, &q)
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.message, "code": e.code }))))
+        .map_err(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({ "error": e.message, "code": e.code }))))
 }
 
 async fn api_workbench_post(
@@ -341,7 +341,7 @@ async fn api_workbench_post(
     hub.workbench
         .post(&action, &body)
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.message, "code": e.code }))))
+        .map_err(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({ "error": e.message, "code": e.code }))))
 }
 
 async fn api_state(
