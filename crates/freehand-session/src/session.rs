@@ -748,7 +748,7 @@ fn fallback_title(session_dir: &Path) -> String {
     for item in arr.into_iter().flatten() {
         if item.get("role").and_then(Value::as_str) == Some("user") {
             let txt = freehand_core::compaction::text_of_content(item.get("content"));
-            let clean = txt.trim();
+            let clean = crate::export::user_text(&txt);
             if !clean.is_empty() && !clean.starts_with("[harness]") {
                 let first = clean.lines().next().unwrap_or(clean).trim();
                 return first.chars().take(80).collect();
