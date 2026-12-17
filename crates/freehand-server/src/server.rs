@@ -27,7 +27,7 @@ use freehand_core::auth::{self, random_urlsafe, Store};
 use freehand_core::win;
 use freehand_mcp::mcp;
 use freehand_session::{catalog, session, usercommands};
-use freehand_winpty::workbench::Workbench;
+use freehand_winpty::workbench::{self, Place, Workbench};
 
 use crate::assets;
 use crate::controller::Controller;
@@ -55,7 +55,7 @@ pub struct HubState {
 impl HubState {
     pub fn new(default_cwd: PathBuf) -> Self {
         Self {
-            workbench: Arc::new(Workbench::new(default_cwd.clone())),
+            workbench: Arc::new(Workbench::default()),
             default_cwd,
             token: random_urlsafe(24),
             build_id: env!("CARGO_PKG_VERSION").to_string(),
@@ -113,6 +113,27 @@ impl HubState {
         })?;
         guard.insert(sid.to_string(), c.clone());
         Ok(c)
+    }
+
+    /// Where a workbench action acts: the page names a conversation or a folder, the server works out the rest.
+    pub async fn place(&self, session: &str, folder: &str) -> Result<Option<Place>, (StatusCode, Json<Value>)> {
+        let (session, session_dir, cwd) = if !session.is_empty() {
+            let c = self.controller(session).await?;
+            (Some(c.id.clone()), Some(c.dir.clone()), c.cwd.clone())
+        } else if !folder.is_empty() {
+            let dir = fs::canonicalize(folder).ok().filter(|p| p.is_dir()).ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": "That folder does not exist.", "code": "workbench" })))
+            })?;
+            (None, None, dir)
+        } else {
+            return Ok(None);
+        };
+        let busy = self.controllers.lock().await.values()
+            .filter(|c| c.busy.load(std::sync::atomic::Ordering::SeqCst))
+            .map(|c| workbench::real(&c.cwd))
+            .collect();
+        let project = Some(session::project_key(&cwd));
+        Ok(Some(Place { session, session_dir, cwd, project, busy }))
     }
 }
 
@@ -327,10 +348,12 @@ async fn api_workbench_get(
     AxumPath(action): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ask = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+    let place = hub.place(ask("session"), ask("folder")).await?;
     hub.workbench
-        .get(&action, &q)
+        .get(&action, &q, place.as_ref())
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.message, "code": e.code }))))
+        .map_err(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({ "error": e.message, "code": e.code }))))
 }
 
 async fn api_workbench_post(
@@ -338,10 +361,12 @@ async fn api_workbench_post(
     AxumPath(action): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ask = |k: &str| body[k].as_str().unwrap_or("");
+    let place = hub.place(ask("session"), ask("folder")).await?;
     hub.workbench
-        .post(&action, &body)
+        .post(&action, &body, place.as_ref())
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.message, "code": e.code }))))
+        .map_err(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({ "error": e.message, "code": e.code }))))
 }
 
 async fn api_state(
