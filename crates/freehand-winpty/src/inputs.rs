@@ -2,8 +2,9 @@
 //! Windows image path extraction (`C:\...`, UNC, quoted, dragged files), and streamed `!` shell execution.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,9 +15,12 @@ use tokio::sync::mpsc;
 
 use crate::attachments;
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// What `run_shell_streamed` returns for a command that was stopped.
+pub const STOPPED: i32 = 130;
 const INDEX_TTL: Duration = Duration::from_secs(15);
 const MAX_INDEX_FILES: usize = 25_000;
-const MAX_IMAGES_PER_MSG: usize = 8;
+pub const MAX_IMAGES_PER_MSG: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct FileEntry {
@@ -186,41 +190,84 @@ pub struct HistoryEntry {
     pub text: String,
 }
 
-/// Project-aware multiline composer history stored in `~/.freehand/history`.
+/// Project-aware multiline composer history stored in `~/.freehand/history`, in the format the Python version also
+/// reads and writes: a `# time · folder` line, then each line of the message after a `+`.
 pub struct ProjectHistory {
     path: PathBuf,
     cwd_key: String,
     all: Vec<HistoryEntry>,
 }
 
+/// Earlier versions of this port wrote a message as one line, with `\\`, `\n` and `\r` escaped.
+fn unescape_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            other => {
+                out.push('\\');
+                out.extend(other);
+            }
+        }
+    }
+    out
+}
+
+fn parse_history(text: &str) -> Vec<HistoryEntry> {
+    let mut all: Vec<HistoryEntry> = Vec::new();
+    let (mut ts, mut cwd) = (String::new(), String::new());
+    let mut in_message = false;
+    for line in text.split('\n') {
+        if let Some(part) = line.strip_prefix('+') {
+            if in_message {
+                let last = all.last_mut().expect("a message is open");
+                last.text.push('\n');
+                last.text.push_str(part);
+            } else {
+                all.push(HistoryEntry { ts: ts.clone(), cwd: cwd.clone(), text: part.to_string() });
+                in_message = true;
+            }
+            continue;
+        }
+        in_message = false;
+        if let Some(head) = line.strip_prefix("# ") {
+            let (t, c) = head.split_once(" · ").unwrap_or((head, ""));
+            ts = t.trim().to_string();
+            cwd = c.trim().to_string();
+        } else if !line.trim().is_empty() {
+            let text = unescape_line(line.trim_end_matches('\r'));
+            all.push(HistoryEntry { ts: ts.clone(), cwd: cwd.clone(), text });
+        }
+    }
+    all
+}
+
+fn encode_history(entry: &HistoryEntry) -> String {
+    let mut out = format!("\n# {} · {}\n", entry.ts, entry.cwd);
+    for line in entry.text.split('\n') {
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 impl ProjectHistory {
     pub fn load(cwd: &Path) -> Self {
         let path = freehand_core::win::home_dir().join("history");
-        let cwd_key = freehand_session::session::project_key(cwd);
-        let mut all = Vec::new();
-        if let Ok(file) = File::open(&path) {
-            let mut cur_ts = String::new();
-            let mut cur_cwd = String::new();
-            for line in BufReader::new(file).lines().map_while(Result::ok) {
-                if let Some(meta) = line.strip_prefix("# ") {
-                    if let Some((t, c)) = meta.split_once(" · ") {
-                        cur_ts = t.trim().to_string();
-                        cur_cwd = c.trim().to_string();
-                    } else {
-                        cur_ts = meta.trim().to_string();
-                        cur_cwd.clear();
-                    }
-                } else if !line.is_empty() {
-                    let decoded = line.replace("\\n", "\n").replace("\\r", "\r").replace("\\\\", "\\");
-                    all.push(HistoryEntry {
-                        ts: std::mem::take(&mut cur_ts),
-                        cwd: std::mem::take(&mut cur_cwd),
-                        text: decoded,
-                    });
-                }
-            }
+        let raw = fs::read(&path).unwrap_or_default();
+        Self {
+            path,
+            cwd_key: freehand_session::session::project_key(cwd),
+            all: parse_history(&String::from_utf8_lossy(&raw)),
         }
-        Self { path, cwd_key, all }
     }
 
     /// Returns history strings ordered with current project entries first, newest first, deduplicated.
@@ -250,27 +297,21 @@ impl ProjectHistory {
         if self.all.last().is_some_and(|e| e.text == trimmed && e.cwd.eq_ignore_ascii_case(&self.cwd_key)) {
             return;
         }
-        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        self.all.push(HistoryEntry {
-            ts,
+        let entry = HistoryEntry {
+            ts: chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.6f").to_string(),
             cwd: self.cwd_key.clone(),
             text: trimmed.to_string(),
-        });
-        if self.all.len() > 2000 {
-            let drain = self.all.len() - 2000;
-            self.all.drain(..drain);
+        };
+        // Appended, never rewritten: another window may have added to the file since it was read.
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = f.write_all(encode_history(&entry).as_bytes());
         }
-        let mut out = String::new();
-        for e in &self.all {
-            let enc = e.text.replace('\\', "\\\\").replace('\r', "\\r").replace('\n', "\\n");
-            out.push_str(&format!("# {} · {}\n{}\n", e.ts, e.cwd, enc));
-        }
-        let _ = freehand_core::win::atomic_write(&self.path, out.as_bytes());
+        self.all.push(entry);
     }
 }
 
-fn is_image_ext(path: &Path) -> bool {
-    path.extension()
+pub(crate) fn is_image_file(path: &Path) -> bool {
+    path.is_file() && path.extension()
         .and_then(|e| e.to_str())
         .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"))
         .unwrap_or(false)
@@ -283,10 +324,23 @@ fn resolve_candidate_image(token: &str, cwd: &Path) -> Option<PathBuf> {
     }
     let p = PathBuf::from(clean);
     let abs = if p.is_absolute() { p } else { cwd.join(p) };
-    (abs.is_file() && is_image_ext(&abs)).then_some(abs)
+    is_image_file(&abs).then_some(abs)
 }
 
 pub type NamedImage = (String, Vec<u8>);
+
+/// Reads an image file and fits it into `max_bytes`.
+pub fn load_image(path: &Path, max_bytes: usize) -> Result<NamedImage, String> {
+    let size = fs::metadata(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?.len();
+    if size > attachments::MAX_INPUT_BYTES as u64 {
+        return Err(format!("Could not attach {}: it is over 20 MB", path.display()));
+    }
+    let raw = fs::read(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let data = attachments::prepare(&raw, max_bytes)
+        .map_err(|e| format!("Could not attach {}: {e}", path.display()))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+    Ok((name, data))
+}
 
 /// Scans pasted/typed text for local or dragged-in Windows image paths, loads & normalizes up to 8 images.
 /// Returns `(cleaned_text, attached_images)` alongside human-readable notices for any unreadable paths.
@@ -344,19 +398,12 @@ pub fn find_images(
                 remove_ranges.push((start, end));
                 continue;
             }
-            match fs::read(&abs) {
-                Ok(raw) => match attachments::prepare(&raw, max_image_bytes) {
-                    Ok(prepared) => {
-                        let name = abs
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "image.png".into());
-                        images.push((name, prepared));
-                        remove_ranges.push((start, end));
-                    }
-                    Err(e) => notes.push(format!("Could not prepare {}: {e}", abs.display())),
-                },
-                Err(e) => notes.push(format!("Could not read {}: {e}", abs.display())),
+            match load_image(&abs, max_image_bytes) {
+                Ok(image) => {
+                    images.push(image);
+                    remove_ranges.push((start, end));
+                }
+                Err(e) => notes.push(e),
             }
         }
     }
@@ -382,7 +429,7 @@ pub fn find_images(
     (final_txt, images, notes)
 }
 
-/// Executes a quick local `!` shell command cleanly with real-time streamed output lines.
+/// Runs a `!` command, sending its output on line by line, until it ends or `cancel` is set.
 pub fn run_shell_streamed(
     command: &str,
     cwd: &Path,
@@ -403,59 +450,57 @@ pub fn run_shell_streamed(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
     let Ok(mut child) = cmd.spawn() else {
         let _ = line_tx.send("Failed to spawn shell".into());
         return 1;
     };
 
-    let tx_out = line_tx.clone();
-    let out_h = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            for l in BufReader::new(out).lines().map_while(Result::ok) {
-                let _ = tx_out.send(l);
-            }
-        })
-    });
-    let tx_err = line_tx.clone();
-    let err_h = child.stderr.take().map(|err| {
-        std::thread::spawn(move || {
-            for l in BufReader::new(err).lines().map_while(Result::ok) {
-                let _ = tx_err.send(l);
-            }
-        })
-    });
-
+    let readers = [
+        child.stdout.take().map(|out| forward_lines(out, line_tx.clone())),
+        child.stderr.take().map(|err| forward_lines(err, line_tx)),
+    ];
+    let mut status = None;
     loop {
         if cancel.load(Ordering::SeqCst) {
+            // The shell's children too: killing only the shell leaves the command itself running. The readers are not
+            // waited for, because something that outlives this may still hold the pipes.
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &child.id().to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
             let _ = child.kill();
-            break;
+            return STOPPED;
         }
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                if let Some(h) = out_h {
-                    let _ = h.join();
-                }
-                if let Some(h) = err_h {
-                    let _ = h.join();
-                }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(done) => status = done,
+                Err(_) => return 1,
+            }
+        }
+        if let Some(st) = status {
+            if readers.iter().flatten().all(|h| h.is_finished()) {
                 return st.code().unwrap_or(1);
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => break,
         }
+        std::thread::sleep(Duration::from_millis(25));
     }
-    if let Some(h) = out_h {
-        let _ = h.join();
-    }
-    if let Some(h) = err_h {
-        let _ = h.join();
-    }
-    130
+}
+
+/// Sends a pipe's lines on. Bytes that are not UTF-8 (a console program's own code page) are replaced, not fatal.
+fn forward_lines(pipe: impl Read + Send + 'static, tx: mpsc::UnboundedSender<String>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(pipe);
+        let mut raw = Vec::new();
+        while reader.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
+            let _ = tx.send(String::from_utf8_lossy(&raw).trim_end_matches(['\r', '\n']).to_string());
+            raw.clear();
+        }
+    })
 }
 
 #[cfg(test)]
@@ -478,6 +523,54 @@ mod tests {
         assert_eq!(imgs[0].0, "screen shot.png");
         assert!(clean.contains("inspect this"));
         assert!(!clean.contains("screen shot.png"));
+    }
+
+    #[test]
+    fn history_round_trips_in_the_shared_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        // One entry as the Python version writes it, then two as earlier versions of this port did.
+        fs::write(
+            &path,
+            "\n# 2026-12-01 10:00:00.123456 · D:\\proj\n+first\n+\n+third line\n\
+             # 2026-12-02 10:00:00 · D:\\proj\nopen C:\\\\new\\\\raw\\nthen stop\n# 2026-12-03 · C:\\other\nplain\n",
+        )
+        .unwrap();
+        let load = || ProjectHistory {
+            path: path.clone(),
+            cwd_key: "D:\\proj".into(),
+            all: parse_history(&fs::read_to_string(&path).unwrap()),
+        };
+        let texts = |h: &ProjectHistory| h.all.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+        let mut h = load();
+        assert_eq!(texts(&h), ["first\n\nthird line", "open C:\\new\\raw\nthen stop", "plain"]);
+        assert_eq!(h.all[2].cwd, "C:\\other");
+
+        for text in ["cd C:\\new\\r", "a\n\n# not a heading\n+b", "héllo \\n"] {
+            h.append(text);
+        }
+        assert_eq!(texts(&load()), texts(&h));
+        assert_eq!(load().ordered()[0].text, "héllo \\n");
+        assert!(fs::read_to_string(&path).unwrap().ends_with("· D:\\proj\n+héllo \\n\n"));
+    }
+
+    #[test]
+    fn stopping_a_shell_command_ends_it_and_bad_bytes_do_not_end_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stop, cwd) = (cancel.clone(), dir.path().to_path_buf());
+        let run = std::thread::spawn(move || run_shell_streamed("echo one && ping -n 60 127.0.0.1", &cwd, tx, stop));
+        assert_eq!(rx.blocking_recv().unwrap().trim(), "one");
+        let began = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(run.join().unwrap(), STOPPED);
+        assert!(began.elapsed() < Duration::from_secs(30));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        forward_lines(std::io::Cursor::new(b"caf\x82\r\nnext".to_vec()), tx).join().unwrap();
+        assert_eq!(rx.try_recv().unwrap(), "caf\u{fffd}");
+        assert_eq!(rx.try_recv().unwrap(), "next");
     }
 
     #[test]

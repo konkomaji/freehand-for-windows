@@ -34,6 +34,8 @@ pub enum LogBlock {
         patch: String,
     },
     ShellRun {
+        /// Its output arrives while other blocks are added, so it is found by this and not by position.
+        id: u64,
         command: String,
         shared: bool,
         lines: Vec<String>,
@@ -340,6 +342,7 @@ pub fn render_block(
             shared,
             lines,
             exit_code,
+            ..
         } => {
             let mut out = Vec::new();
             let mode = if *shared { "! " } else { "!! " };
@@ -369,12 +372,12 @@ pub fn render_block(
             }
             if let Some(code) = exit_code {
                 let c = if *code == 0 { pal.good } else { pal.bad };
-                out.push(format!(
-                    "    {}[exit {code}{}]{}",
-                    style::fg(c),
-                    if *shared { " · shared with model" } else { "" },
-                    style::reset()
-                ));
+                let what = if *code == freehand_winpty::inputs::STOPPED && !*shared {
+                    "stopped".to_string()
+                } else {
+                    format!("exit {code}{}", if *shared { " · shared with model" } else { "" })
+                };
+                out.push(format!("    {}[{what}]{}", style::fg(c), style::reset()));
             }
             out
         }
@@ -450,8 +453,17 @@ pub fn render_markdown(
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut code_buf = String::new();
+    let mut table: Vec<&str> = Vec::new();
 
     for raw_line in src.lines() {
+        let is_row = !in_code && raw_line.trim().starts_with('|');
+        if is_row {
+            table.push(raw_line.trim());
+            continue;
+        }
+        if !table.is_empty() {
+            out.extend(render_table(&std::mem::take(&mut table), w, pal));
+        }
         let trimmed = raw_line.trim_start();
         if let Some(fence_rest) = trimmed.strip_prefix("```") {
             if !in_code {
@@ -536,11 +548,7 @@ pub fn render_markdown(
             }
             continue;
         }
-        if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            let line_c = style::clip(trimmed, w);
-            out.push(format!("  {}{line_c}{}", style::fg(pal.text), style::reset()));
-            continue;
-        }
+
         if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
             let wrapped = style::wrap_plain(item, w.saturating_sub(4));
             for (idx, l) in wrapped.into_iter().enumerate() {
@@ -566,6 +574,63 @@ pub fn render_markdown(
     }
     if in_code && !code_buf.trim().is_empty() {
         code_snippets.push(code_buf.trim_end().to_string());
+    }
+    if !table.is_empty() {
+        out.extend(render_table(&table, w, pal));
+    }
+    out
+}
+
+/// The cells of a `| a | b |` row. `\|` is a bar inside a cell.
+fn table_cells(row: &str) -> Vec<String> {
+    let row = row.trim().trim_start_matches('|');
+    let row = row.strip_suffix('|').filter(|r| !r.ends_with('\\')).unwrap_or(row);
+    let hidden = row.replace("\\|", "\u{0}");
+    hidden.split('|').map(|c| c.trim().replace('\u{0}', "|")).collect()
+}
+
+/// Draws a Markdown table with its columns lined up, wrapping cells when it is wider than `w`. Rows without the
+/// `| --- |` line under the first are not a table and stay as they are.
+fn render_table(rows: &[&str], w: usize, pal: &Palette) -> Vec<String> {
+    const GAP: usize = 3;
+    let ruled = rows.get(1).is_some_and(|r| r.contains('-') && r.chars().all(|c| "|-: ".contains(c)));
+    let cells: Vec<Vec<String>> =
+        rows.iter().enumerate().filter(|(i, _)| *i != 1).map(|(_, r)| table_cells(r)).collect();
+    let cols = cells.iter().map(Vec::len).max().unwrap_or(0);
+    // A column is at least 8 wide when wrapped; with no room for that, plain lines are easier to read.
+    if !ruled || cols * (8 + GAP) > w + GAP {
+        let line = |r: &&str| format!("  {}{}{}", style::fg(pal.text), style::clip(r, w), style::reset());
+        return rows.iter().map(line).collect();
+    }
+    let shown_width = |cell: &str| style::str_width(&render_inline_md(cell, pal));
+    let mut widths: Vec<usize> = (0..cols)
+        .map(|c| cells.iter().filter_map(|r| r.get(c)).map(|cell| shown_width(cell)).max().unwrap_or(0).max(1))
+        .collect();
+    while widths.iter().sum::<usize>() + GAP * (cols - 1) > w {
+        let widest = (0..cols).max_by_key(|c| widths[*c]).unwrap_or(0);
+        widths[widest] -= 1;
+    }
+    let mut out = Vec::new();
+    for (i, row) in cells.iter().enumerate() {
+        let wrapped: Vec<Vec<String>> = (0..cols)
+            .map(|c| match row.get(c) {
+                Some(cell) if shown_width(cell) > widths[c] => style::wrap_plain(cell, widths[c]),
+                cell => vec![cell.cloned().unwrap_or_default()],
+            })
+            .collect();
+        for l in 0..wrapped.iter().map(Vec::len).max().unwrap_or(0) {
+            let mut line = format!("  {}{}", style::fg(pal.text), if i == 0 { "\x1b[1m" } else { "" });
+            for (c, parts) in wrapped.iter().enumerate() {
+                let text = render_inline_md(parts.get(l).map_or("", String::as_str), pal);
+                let pad = " ".repeat(widths[c].saturating_sub(style::str_width(&text)) + if c + 1 < cols { GAP } else { 0 });
+                line.push_str(&format!("{text}{pad}"));
+            }
+            out.push(format!("{}{}", line.trim_end(), style::reset()));
+        }
+        if i == 0 {
+            let rule = widths.iter().map(|n| "─".repeat(*n)).collect::<Vec<_>>().join(&" ".repeat(GAP));
+            out.push(format!("  {}{rule}{}", style::fg(pal.rule), style::reset()));
+        }
     }
     out
 }
@@ -611,6 +676,10 @@ pub fn replay_blocks(timeline: &[Value], max_entries: usize) -> Vec<LogBlock> {
         match kind {
             "user" => {
                 let txt = entry.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                if entry.get("context_only").and_then(Value::as_bool) == Some(true) {
+                    blocks.push(LogBlock::Note { text: txt, warn: false }); // a shared `!command`
+                    continue;
+                }
                 let imgs = entry.get("images").and_then(Value::as_u64).unwrap_or(0) as usize;
                 blocks.push(LogBlock::User { text: txt, images: imgs });
             }
@@ -678,20 +747,21 @@ pub fn shortcuts_card() -> &'static str {
      \n\
      Composer:\n\
        Enter           Send message (accepts / or @ completion when menu open)\n\
-       Shift+Enter / Ctrl+J   Insert newline\n\
-       Up / Down       Move cursor or browse project-local history\n\
+       Shift+Enter / Alt+Enter / Ctrl+J / \\ then Enter   Insert newline\n\
+       Up / Down       Move cursor or browse history; on an empty draft, Up takes a queued message back\n\
        Ctrl+R          Reverse-search input history\n\
        Ctrl+V          Paste image or text from Windows clipboard\n\
        Ctrl+G          Edit draft in $VISUAL / $EDITOR / notepad.exe\n\
        Alt+P           Quick switch model\n\
-       !cmd / !!cmd    Run shell command (!! stays local, ! shares with model)\n\
+       !cmd / !!cmd    Run shell command (!! stays local, ! shares with model); Esc stops it\n\
      \n\
      Transcript & Navigation:\n\
        PageUp / Down   Scroll conversation history (mouse wheel when /mouse on)\n\
-       Ctrl+F          Search conversation log (n / N next / prev)\n\
+       Ctrl+F          Search conversation log (Enter older, Down newer)\n\
        Ctrl+O          Expand / collapse command groups and thinking blocks\n\
-       Esc             Interrupt running model call or close active menu\n\
-       Esc Esc         Rewind conversation & files to an earlier turn\n\
+       Esc             Close the completion menu, or stop the model or a running !cmd\n\
+       Esc Esc         Clear the draft; when it is empty, rewind conversation & files\n\
+       Ctrl+C          Stop, else clear the draft, else quit on a second press\n\
        Ctrl+D          Quit Freehand (preserves scrollback on exit)"
 }
 
@@ -729,5 +799,23 @@ mod tests {
         );
         assert!(lines.iter().any(|l| l.contains("Title")));
         assert_eq!(snippets, vec!["fn hi() {}"]);
+    }
+
+    #[test]
+    fn tables_line_up_and_wrap() {
+        let draw = |src: &str, w: usize| -> Vec<String> {
+            let lines = render_markdown(src, w, &style::DARK, &mut Vec::new());
+            lines.iter().map(|l| style::clean_text(l).trim_end().to_string()).collect()
+        };
+        let src = "| Name | What |\n|:--|---|\n| `a` | one \\| two |\n| 漢字 | **x** |\nafter";
+        assert_eq!(
+            draw(src, 60),
+            ["  Name   What", "  ────   ─────────", "  a      one | two", "  漢字   x", "  after"]
+        );
+        let wide = format!("| k | v |\n|---|---|\n| id | {} |", "word ".repeat(20));
+        let lines = draw(&wide, 40);
+        assert!(lines.len() > 4 && lines.iter().all(|l| style::str_width(l) <= 42), "{lines:?}");
+        // Half a table while a reply streams in, and a plain line that starts with a bar.
+        assert_eq!(draw("| Name | What |", 40), ["  | Name | What |"]);
     }
 }
