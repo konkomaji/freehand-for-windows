@@ -108,7 +108,7 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Validates and resizes/re-encodes `data` into PNG/JPEG bytes fitting `max_bytes`.
+/// Validates and resizes/re-encodes `data` into PNG/JPEG bytes of at most `max_bytes` (0: no limit but the input's).
 pub fn prepare(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     if data.is_empty() {
         return Err("image is empty".into());
@@ -121,7 +121,7 @@ pub fn prepare(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let limit = max_bytes.max(64 * 1024);
+    let limit = if max_bytes == 0 { MAX_INPUT_BYTES } else { max_bytes };
     let ori = read_exif_orientation(data);
 
     // Fast path: already supported format, small enough, and no EXIF rotation needed
@@ -161,9 +161,9 @@ pub fn prepare(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
 
     // Downscale iteratively until fitting `limit`
     let mut cur = img;
-    for _ in 0..5 {
-        let nw = (cur.width() * 3 / 4).max(256);
-        let nh = (cur.height() * 3 / 4).max(256);
+    while cur.width() > 1 || cur.height() > 1 {
+        let nw = (cur.width() * 3 / 4).max(1);
+        let nh = (cur.height() * 3 / 4).max(1);
         cur = cur.resize(nw, nh, FilterType::Lanczos3);
         let jpg = encode_jpeg(&cur, 75)?;
         if jpg.len() <= limit {
@@ -171,7 +171,7 @@ pub fn prepare(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
         }
     }
 
-    encode_jpeg(&cur, 55)
+    Err(format!("image cannot be made smaller than {limit} bytes"))
 }
 
 #[cfg(test)]
@@ -188,5 +188,23 @@ mod tests {
         let ok = prepare(&bytes, 100 * 1024).unwrap();
         assert!(ok.len() <= 100 * 1024);
         assert!(freehand_core::providers::image_mime(&ok).is_some());
+    }
+
+    /// Noise compresses badly, so only shrinking the picture can meet a small limit.
+    #[test]
+    fn the_byte_limit_holds_for_an_image_that_compresses_badly() {
+        let mut seed = 1u32;
+        let img = ImageBuffer::from_fn(900, 700, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let b = seed.to_le_bytes();
+            Rgba([b[1], b[2], b[3], 255])
+        });
+        let mut raw = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img).write_to(&mut raw, ImageFormat::Png).unwrap();
+        let bytes = raw.into_inner();
+        for limit in [200_000usize, 20_000, 4_000] {
+            assert!(prepare(&bytes, limit).unwrap().len() <= limit, "limit {limit}");
+        }
+        assert!(prepare(&bytes, 10).is_err());
     }
 }

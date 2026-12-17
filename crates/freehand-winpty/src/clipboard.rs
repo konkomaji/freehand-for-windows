@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::io::Cursor;
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::ptr;
 
 use image::{ImageFormat, RgbaImage};
@@ -11,6 +12,8 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+
+use crate::inputs::is_image_file;
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
@@ -44,76 +47,63 @@ pub fn copy_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads an image from the Windows clipboard (`CF_DIB`, including `BI_BITFIELDS`, or Explorer `CF_HDROP` image files) and encodes as PNG bytes.
-pub fn read_image_png() -> Option<Vec<u8>> {
+/// What the clipboard offers as an attachment.
+pub enum ClipboardImage {
+    /// A bitmap, encoded as PNG.
+    Bitmap(Vec<u8>),
+    /// Files copied in Explorer, as they are on disk: converting them here would lose a photo's EXIF rotation.
+    Files(Vec<PathBuf>),
+}
+
+/// Reads an image (`CF_DIB`, including `BI_BITFIELDS`) or the image files copied in Explorer (`CF_HDROP`).
+pub fn read_image() -> Option<ClipboardImage> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
             return None;
         }
-        let handle = GetClipboardData(CF_DIB);
-        if !handle.is_null() {
-            let size = GlobalSize(handle);
-            let ptr = GlobalLock(handle) as *const u8;
-            if !ptr.is_null() && size >= std::mem::size_of::<BITMAPINFOHEADER>() {
-                let dib = std::slice::from_raw_parts(ptr, size).to_vec();
-                GlobalUnlock(handle);
-                CloseClipboard();
-                return dib_to_png(&dib);
-            }
-            if !ptr.is_null() {
-                GlobalUnlock(handle);
-            }
-        }
-        let hdrop = GetClipboardData(CF_HDROP);
-        if !hdrop.is_null() {
-            let size = GlobalSize(hdrop);
-            let ptr = GlobalLock(hdrop) as *const u8;
-            if !ptr.is_null() && size >= 20 {
-                let raw = std::slice::from_raw_parts(ptr, size).to_vec();
-                GlobalUnlock(hdrop);
-                CloseClipboard();
-                return first_dropped_image_png(&raw);
-            }
-            if !ptr.is_null() {
-                GlobalUnlock(hdrop);
-            }
-        }
+        let dib = clipboard_bytes(CF_DIB);
+        let drop = if dib.is_none() { clipboard_bytes(CF_HDROP) } else { None };
         CloseClipboard();
-        None
+        if let Some(dib) = dib {
+            return dib_to_png(&dib).map(ClipboardImage::Bitmap);
+        }
+        let files: Vec<PathBuf> = dropped_paths(&drop?).into_iter().filter(|p| is_image_file(p)).collect();
+        (!files.is_empty()).then_some(ClipboardImage::Files(files))
     }
 }
 
-fn first_dropped_image_png(dropfiles: &[u8]) -> Option<Vec<u8>> {
-    if dropfiles.len() < 20 {
+/// Copies one format's data. The clipboard must be open.
+unsafe fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+    let handle = GetClipboardData(format);
+    if handle.is_null() {
         return None;
     }
-    let offset = u32::from_le_bytes(dropfiles[0..4].try_into().ok()?) as usize;
-    let f_wide = u32::from_le_bytes(dropfiles[16..20].try_into().ok()?) != 0;
-    let tail = dropfiles.get(offset..)?;
-    let path_str = if f_wide {
-        let mut units = Vec::new();
-        for ch in tail.chunks_exact(2) {
-            let u = u16::from_le_bytes([ch[0], ch[1]]);
-            if u == 0 {
-                break;
-            }
-            units.push(u);
-        }
-        String::from_utf16_lossy(&units)
-    } else {
-        let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-        String::from_utf8_lossy(&tail[..end]).into_owned()
+    let size = GlobalSize(handle);
+    let ptr = GlobalLock(handle) as *const u8;
+    if ptr.is_null() {
+        return None;
+    }
+    let data = std::slice::from_raw_parts(ptr, size).to_vec();
+    GlobalUnlock(handle);
+    Some(data)
+}
+
+/// The paths in a `DROPFILES` block: a list of NUL-terminated strings that an empty one ends.
+fn dropped_paths(dropfiles: &[u8]) -> Vec<PathBuf> {
+    let u32_at = |i: usize| dropfiles.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (Some(offset), Some(wide)) = (u32_at(0), u32_at(16)) else {
+        return Vec::new();
     };
-    let p = std::path::Path::new(path_str.trim());
-    let ext = p.extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
-    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") || !p.is_file() {
-        return None;
-    }
-    let bytes = std::fs::read(p).ok()?;
-    let dyn_img = image::load_from_memory(&bytes).ok()?;
-    let mut png = Vec::new();
-    dyn_img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).ok()?;
-    Some(png)
+    let Some(tail) = dropfiles.get(offset as usize..) else {
+        return Vec::new();
+    };
+    let names: Vec<String> = if wide != 0 {
+        let units: Vec<u16> = tail.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        units.split(|u| *u == 0).map(String::from_utf16_lossy).collect()
+    } else {
+        tail.split(|b| *b == 0).map(|n| String::from_utf8_lossy(n).into_owned()).collect()
+    };
+    names.into_iter().take_while(|n| !n.is_empty()).map(PathBuf::from).collect()
 }
 
 fn extract_channel(pixel: u32, mask: u32, default_shift: u32) -> u8 {
@@ -222,6 +212,18 @@ pub fn read_text() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_dropped_path_is_read() {
+        let mut drop = vec![0u8; 20];
+        drop[0] = 20;
+        drop[16] = 1;
+        for unit in "C:\\a b\\één.jpg\0D:\\two.png\0\0junk\0".encode_utf16() {
+            drop.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(dropped_paths(&drop), [PathBuf::from("C:\\a b\\één.jpg"), PathBuf::from("D:\\two.png")]);
+        assert!(dropped_paths(&drop[..10]).is_empty());
+    }
 
     #[test]
     fn dib_bitfields_32bpp_decodes_cleanly() {
