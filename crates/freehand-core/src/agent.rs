@@ -111,7 +111,8 @@ pub fn lookup_pricing(model: &str) -> Option<ModelPricing> {
         "gpt-5.6-terra" => pl(2.0, 0.20, 2.50, 12.0, 4.0, 0.40, 5.0, 18.0, LONG_CONTEXT_ABOVE),
         "gpt-5.6-luna" => pl(0.20, 0.02, 0.25, 1.20, 0.40, 0.04, 0.50, 1.80, LONG_CONTEXT_ABOVE),
         "claude-fable-5-2" => p(8.0, 0.20, 10.0, 40.0),
-        "claude-fable-5-1" | "claude-fable-5" => p(10.0, 1.0, 12.50, 50.0),
+        "claude-fable-5-1" => p(10.0, 0.25, 12.50, 50.0),
+        "claude-fable-5" => p(10.0, 1.0, 12.50, 50.0),
         "claude-opus-5-5" => p(4.0, 0.20, 5.0, 20.0),
         "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => {
             p(5.0, 0.50, 6.25, 25.0)
@@ -240,10 +241,12 @@ curl -s url | jq '.data[]' → 'Fetch JSON from URL and extract data array eleme
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentConfig {
     pub model: String,
     pub api_base: String,
     pub provider: String,
+    /// The variable that holds the key, if the person named one. Read it through `key_env()`.
     pub api_key_env: Option<String>,
     pub auth: String,
     pub stream: bool,
@@ -276,6 +279,9 @@ pub struct AgentConfig {
     #[serde(default = "default_true")]
     pub unbounded_connection_retries: bool,
     pub stream_idle_timeout_ms: u64,
+    /// Anthropic: while a command runs, refresh the prompt cache this many seconds after the last request.
+    pub cache_keepalive_s: Option<f64>,
+    pub cache_keepalive_max: Option<u64>,
     pub gateway: Option<Value>,
     pub connection_id: Option<String>,
     pub project_instructions: Option<bool>,
@@ -299,7 +305,7 @@ impl Default for AgentConfig {
             model: "gpt-6-astra".into(),
             api_base: "https://api.openai.com/v1".into(),
             provider: providers::RESPONSES.into(),
-            api_key_env: Some("OPENAI_API_KEY".into()),
+            api_key_env: None,
             auth: "auto".into(),
             stream: true,
             prompt_cache_key: true,
@@ -331,12 +337,82 @@ impl Default for AgentConfig {
             stream_max_retries: 5,
             unbounded_connection_retries: true,
             stream_idle_timeout_ms: 300_000,
+            cache_keepalive_s: Some(240.0),
+            cache_keepalive_max: None,
             gateway: None,
             connection_id: None,
             project_instructions: None,
             mid_turn_steering: json!("auto"),
             extra: HashMap::new(),
         }
+    }
+}
+
+impl AgentConfig {
+    /// The variable that holds this config's API key. One the person named is used as named. The provider's own
+    /// (OPENAI_API_KEY, ANTHROPIC_API_KEY) stands in only at the provider's own address: that key belongs to that
+    /// service, and no other address may receive it.
+    pub fn key_env(&self) -> Option<&str> {
+        if let Some(named) = self.api_key_env.as_deref().filter(|s| !s.is_empty()) {
+            return Some(named);
+        }
+        let prov = ProviderKind::from_name(&self.provider);
+        let base = self.api_base.trim_end_matches('/');
+        let own = !prov.default_key_env().is_empty() && (base.is_empty() || base == prov.default_api_base());
+        own.then(|| prov.default_key_env())
+    }
+
+    /// Whether the ChatGPT sign-in signs this config's calls: only at OpenAI's own address, and not when the person
+    /// named another key that is set.
+    pub fn plan_signs(&self, store: &Store) -> bool {
+        match self.auth.as_str() {
+            "chatgpt" => return true,
+            "auto" => {}
+            _ => return false,
+        }
+        let prov = ProviderKind::from_name(&self.provider);
+        let named = self.api_key_env.as_deref().filter(|e| !e.is_empty() && *e != prov.default_key_env());
+        prov == ProviderKind::Responses
+            && self.api_base.trim_end_matches('/') == prov.default_api_base()
+            && named.is_none_or(|e| store.resolve_api_key(e).is_none())
+            && store.has_login()
+    }
+
+    /// The token that signs this config's calls, and what kind it is ("none" when there is none).
+    pub async fn credential(&self, store: &Store, force_refresh: bool) -> Result<(Option<String>, String), AuthError> {
+        if self.auth == "none" {
+            return Ok((None, "none".into()));
+        }
+        if self.auth == "google" {
+            return Ok((Some(auth::google_access_token(force_refresh).await?), "google".into()));
+        }
+        if self.plan_signs(store) {
+            return Ok((Some(store.access_token(force_refresh).await?), "chatgpt".into()));
+        }
+        if let Some(tok) = self.key_env().and_then(|env| store.resolve_api_key(env)) {
+            return Ok((Some(tok), "api_key".into()));
+        }
+        if self.auth == "auto" {
+            return Ok((None, "none".into()));
+        }
+        Err(AuthError::NeedLogin(format!(
+            "missing credential for {} (set {} or use `/login` / `freehand login`)",
+            self.provider,
+            self.key_env().unwrap_or("--api-key-env")
+        )))
+    }
+
+    /// Reads a session's `config.json`. A missing or null setting takes its default; a wrong one is an error, because
+    /// running with default settings would silently change the model and the address.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let mut val: Value = serde_json::from_str(text).map_err(|e| format!("not valid JSON ({e})"))?;
+        let defaults = serde_json::to_value(Self::default()).unwrap_or_default();
+        let obj = val.as_object_mut().ok_or("not a JSON object")?;
+        // For these two, null means "off" where the default is a number.
+        obj.retain(|k, v| {
+            !v.is_null() || matches!(k.as_str(), "max_turns" | "cache_keepalive_s") || defaults[k.as_str()].is_null()
+        });
+        serde_json::from_value(val).map_err(|e| e.to_string())
     }
 }
 
@@ -495,6 +571,11 @@ pub struct Agent {
     pub transcript_sha: String,
     pub saved_len: usize,
     pub saved_bytes: usize,
+    /// The last Anthropic request, while its prompt cache is worth keeping warm.
+    last_wire: Option<Value>,
+    cache_t0: Instant,
+    last_cache_tokens: u64,
+    keepalive_off: bool,
     pub observer: broadcast::Sender<AgentEvent>,
     pub pre_bash_hook: Option<PreBashHook>,
     pub post_bash_hook: Option<PostBashHook>,
@@ -526,6 +607,44 @@ fn refused_here(msg: &str, api_base: &str) -> bool {
         || low.contains("errno 111");
     let host = host_of(api_base);
     refused && (host == "localhost" || host == "::1" || host == "0.0.0.0" || host.starts_with("127."))
+}
+
+/// A certificate that is not trusted stays untrusted, so a retry cannot help.
+fn certificate_problem(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("certificate") || low.contains("unknownissuer")
+}
+
+/// A tool call's arguments, and why it cannot run as given. Streamed arguments can arrive truncated or mistyped.
+fn parse_tool_call(call: &providers::ToolCallRequest) -> (Value, Option<String>) {
+    let name = &call.name;
+    let args: Value = match serde_json::from_str(&call.arguments) {
+        Ok(v) => v,
+        Err(e) => {
+            let why = format!("{name}: arguments are not valid JSON ({e})");
+            return (json!({}), Some(call.invalid.clone().unwrap_or(why)));
+        }
+    };
+    let timeout_ok = match &args["timeout_s"] {
+        Value::Null | Value::Number(_) => true,
+        Value::String(s) => !s.trim().is_empty() && s.trim().chars().all(|c| c.is_ascii_digit()),
+        _ => false,
+    };
+    let problem = if call.invalid.is_some() {
+        call.invalid.clone()
+    } else if !args.is_object() {
+        Some(format!("{name}: arguments must be a JSON object; nothing was run"))
+    } else if name != "bash" {
+        Some(format!("unknown tool {name}"))
+    } else if !args["command"].is_string() {
+        let got: String = args.to_string().chars().take(500).collect();
+        Some(format!("{name}: missing or invalid argument(s) command; nothing was run. Received: {got}"))
+    } else if !timeout_ok {
+        Some("bash: timeout_s must be a number of seconds; nothing was run".into())
+    } else {
+        None
+    };
+    (if args.is_object() { args } else { json!({}) }, problem)
 }
 
 pub fn error_detail(body: &str) -> String {
@@ -802,7 +921,9 @@ impl Agent {
         let cfg_path = session_dir.join("config.json");
         let mut cfg: AgentConfig = if cfg_path.is_file() {
             let txt = fs::read_to_string(&cfg_path)?;
-            serde_json::from_str(&txt).unwrap_or_default()
+            AgentConfig::from_json(txt.trim_start_matches('\u{feff}')).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", cfg_path.display()))
+            })?
         } else {
             let def = AgentConfig::default();
             win::atomic_write_json(&cfg_path, &serde_json::to_value(&def).unwrap())?;
@@ -853,7 +974,7 @@ impl Agent {
             .or_else(|_| std::env::var("USER"))
             .unwrap_or_else(|_| "user".into());
         let tools = tool_specs(&user);
-        let trace = Trace::open(session_dir)?;
+        let trace = Trace::open(session_dir);
         let (observer, _) = broadcast::channel(512);
 
         let mut agent = Self {
@@ -878,6 +999,10 @@ impl Agent {
             context_est: None,
             saved_len: 0,
             saved_bytes: 0,
+            last_wire: None,
+            cache_t0: Instant::now(),
+            last_cache_tokens: 0,
+            keepalive_off: false,
             observer,
             pre_bash_hook: None,
             post_bash_hook: None,
@@ -1000,7 +1125,8 @@ impl Agent {
     }
 
     pub fn queue_message(&self, text: String) {
-        self.inbox.lock().unwrap().push_back((text.clone(), Vec::new()));
+        let mut q = self.inbox.lock().unwrap();
+        q.push_back((text.clone(), Vec::new()));
         if self.steerable && self.provider == ProviderKind::Responses {
             self.steer_tx.lock().unwrap().push(text);
         }
@@ -1010,6 +1136,10 @@ impl Agent {
         let mut q = self.inbox.lock().unwrap();
         if let Some(pos) = q.iter().rposition(|(x, imgs)| x == text && imgs.is_empty()) {
             q.remove(pos);
+            let mut steer = self.steer_tx.lock().unwrap();
+            if let Some(i) = steer.iter().rposition(|x| x == text) {
+                steer.remove(i);
+            }
             return true;
         }
         false
@@ -1213,35 +1343,23 @@ impl Agent {
     }
 
     async fn resolve_credential(&self, force_refresh: bool) -> Result<(Option<String>, String), AuthError> {
-        let auth_mode = self.cfg.auth.as_str();
-        if auth_mode == "none" {
-            return Ok((None, "none".into()));
+        self.cfg.credential(&self.store, force_refresh).await
+    }
+
+    /// Prices per token for a request of `inp` input tokens.
+    fn rates(&self, inp: u64) -> Option<TokenRates> {
+        if let Some(pr) = self.cfg.pricing_per_token.as_ref().and_then(Value::as_object) {
+            let n = |k: &str| pr.get(k).and_then(Value::as_f64);
+            let input = n("input").unwrap_or(0.0);
+            return Some(TokenRates {
+                input,
+                cached_input: n("cached_input").unwrap_or(0.0),
+                cache_write: n("cache_write").unwrap_or(input),
+                output: n("output").unwrap_or(0.0),
+            });
         }
-        if auth_mode == "google" {
-            let tok = crate::auth::google_access_token(force_refresh).await?;
-            return Ok((Some(tok), "google".into()));
-        }
-        if auth_mode == "chatgpt"
-            || (auth_mode == "auto"
-                && self.provider == ProviderKind::Responses
-                && self.cfg.api_base.trim_end_matches('/') == ProviderKind::Responses.default_api_base()
-                && self.store.has_login())
-        {
-            let tok = self.store.access_token(force_refresh).await?;
-            return Ok((Some(tok), "chatgpt".into()));
-        }
-        if let Some(env_name) = self.cfg.api_key_env.as_deref().filter(|s| !s.is_empty()) {
-            if let Some(tok) = self.store.resolve_api_key(env_name) {
-                return Ok((Some(tok), "api_key".into()));
-            }
-        }
-        if auth_mode == "auto" {
-            return Ok((None, "none".into()));
-        }
-        Err(AuthError::NeedLogin(format!(
-            "missing credential for {} (set {:?} or use `/login` / `freehand login`)",
-            self.cfg.provider, self.cfg.api_key_env
-        )))
+        let p = lookup_pricing(&self.cfg.model)?;
+        Some(p.long.filter(|_| inp > p.long_above).unwrap_or(p.standard))
     }
 
     fn apply_usage(&mut self, resp: &NormalizedResponse, latency_s: f64) {
@@ -1267,34 +1385,7 @@ impl Agent {
         self.context_est = None;
         self.meta.model_latency_s = ((self.meta.model_latency_s + latency_s) * 10.0).round() / 10.0;
 
-        let pricing = self
-            .cfg
-            .pricing_per_token
-            .as_ref()
-            .and_then(|v| v.as_object())
-            .map(|pr| {
-                let inp_r = pr.get("input").and_then(Value::as_f64).unwrap_or(0.0);
-                let c_r = pr.get("cached_input").and_then(Value::as_f64).unwrap_or(0.0);
-                let cw_r = pr.get("cache_write").and_then(Value::as_f64).unwrap_or(inp_r);
-                let out_r = pr.get("output").and_then(Value::as_f64).unwrap_or(0.0);
-                ModelPricing {
-                    standard: TokenRates {
-                        input: inp_r,
-                        cached_input: c_r,
-                        cache_write: cw_r,
-                        output: out_r,
-                    },
-                    long: None,
-                    long_above: LONG_CONTEXT_ABOVE,
-                }
-            })
-            .or_else(|| lookup_pricing(&self.cfg.model));
-
-        if let Some(p) = pricing {
-            let rates = match p.long {
-                Some(long) if inp > p.long_above => long,
-                _ => p.standard,
-            };
+        if let Some(rates) = self.rates(inp) {
             let plain = inp.saturating_sub(cached + cache_write) as f64;
             let step_cost = plain * rates.input
                 + (cached as f64) * rates.cached_input
@@ -1356,7 +1447,7 @@ impl Agent {
             detail.push('.');
         }
         let chatgpt = self.meta.auth == "chatgpt";
-        let env = self.cfg.api_key_env.as_deref().unwrap_or("");
+        let env = self.cfg.key_env().unwrap_or("");
         let retried = if retried_s > 0.5 {
             format!(", still after retrying for {retried_s:.0}s")
         } else {
@@ -1592,6 +1683,7 @@ impl Agent {
             return false;
         }
 
+        let _ = self.trace.edit(self.meta.turn, "compaction", &original, &replacement, auth::now_epoch());
         self.sync_transcript_edits("compaction");
         if self.transcript_sha != original_sha {
             let _ = self.observer.send(AgentEvent::Compaction {
@@ -1711,6 +1803,7 @@ impl Agent {
             // Drain any queued messages arrived before this model step
             {
                 let mut q = self.inbox.lock().unwrap();
+                self.steer_tx.lock().unwrap().clear(); // delivered here, so it must not be steered in as well
                 while let Some((msg, imgs)) = q.pop_front() {
                     let refs: Vec<(&str, &[u8])> = imgs.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
                     self.items.push(providers::user_item(self.provider, &msg, &refs));
@@ -1814,7 +1907,7 @@ impl Agent {
                         continue;
                     }
                     let img_rejected = (matches!(status, Some(400 | 422)) && (image_kw_re().is_match(&body) || image_input_error(&body)))
-                        || (status == Some(200) && image_input_error(&body));
+                        || (matches!(status, None | Some(200)) && image_input_error(&body));
                     if img_rejected && providers::strip_images(self.provider, &mut self.items) > 0 {
                         let clip: String = body.chars().take(1000).collect();
                         if matches!(status, Some(400 | 422)) {
@@ -1964,7 +2057,7 @@ impl Agent {
                     });
                     return Ok(final_text);
                 }
-                let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
+                let (args, invalid) = parse_tool_call(&call);
                 let out_file = self
                     .dir
                     .join("log")
@@ -1982,7 +2075,7 @@ impl Agent {
                     "args": serde_json::to_string(&args).unwrap_or_else(|_| "{}".into()),
                 }));
 
-                let result = if let Some(err) = call.invalid {
+                let result = if let Some(err) = invalid {
                     err
                 } else {
                     self.execute_bash(&args, &out_file).await
@@ -2007,6 +2100,92 @@ impl Agent {
             self.save_transcript().map_err(|e| e.to_string())?;
             let _ = self.save_meta();
         }
+    }
+
+    /// Waits for a command. On Anthropic it keeps the prompt cache warm meanwhile, as long as the refreshes cost less
+    /// than writing the cache again.
+    async fn wait_command(
+        &mut self,
+        mut task: tokio::task::JoinHandle<std::io::Result<win::CommandOutcome>>,
+        timeout_s: u64,
+    ) -> std::io::Result<win::CommandOutcome> {
+        let deadline = Instant::now() + Duration::from_secs(timeout_s);
+        let interval = self.cfg.cache_keepalive_s.filter(|s| *s > 0.0 && *s < 300.0);
+        let rates = self
+            .rates(self.meta.last_context_tokens)
+            .filter(|r| 0.0 < r.cached_input && r.cached_input < r.cache_write);
+        if let (Some(interval), Some(r), true) = (interval, rates, self.last_wire.is_some()) {
+            let tokens = self.last_cache_tokens as f64;
+            let stop_at = self.meta.cost_usd + tokens * (r.cache_write - r.cached_input);
+            for _ in 0..self.cfg.cache_keepalive_max.unwrap_or(200) {
+                let due = self.cache_t0 + Duration::from_secs_f64(interval);
+                if due >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    res = &mut task => return res.map_err(std::io::Error::other)?,
+                    _ = tokio::time::sleep_until(due.into()) => {}
+                }
+                let after = self.meta.cost_usd + tokens * r.cached_input;
+                let expired = self.cache_t0.elapsed() >= Duration::from_secs(300);
+                if after >= stop_at || self.cfg.max_cost_usd.is_some_and(|b| after > b) || expired {
+                    break;
+                }
+                self.cache_t0 = Instant::now();
+                let usage = tokio::select! {
+                    res = &mut task => return res.map_err(std::io::Error::other)?,
+                    u = self.send_keepalive() => u,
+                };
+                if !self.record_keepalive(usage) {
+                    break;
+                }
+            }
+        }
+        task.await.map_err(std::io::Error::other)?
+    }
+
+    async fn send_keepalive(&self) -> Result<Value, u16> {
+        let wire = self.last_wire.as_ref().ok_or(0u16)?;
+        let (tok, auth_mode) = self.resolve_credential(false).await.map_err(|_| 0u16)?;
+        let tok = tok.ok_or(0u16)?;
+        let cfg = &self.cfg;
+        providers::refresh_cache(wire, &cfg.api_base, &cfg.model, cfg.accounts.as_ref(), &auth_mode, &tok).await
+    }
+
+    /// Bills a cache refresh. Returns whether another one is worth sending.
+    fn record_keepalive(&mut self, usage: Result<Value, u16>) -> bool {
+        let usage = match usage {
+            Ok(u) => u,
+            Err(status) => {
+                self.keepalive_off = matches!(status, 400 | 404 | 422);
+                self.journal("cache_keepalive", json!({ "ok": false, "status": status }));
+                return false;
+            }
+        };
+        let n = |v: &Value| v.as_u64().unwrap_or(0);
+        let inp = n(&usage["input_tokens"]);
+        let cached = n(&usage["input_tokens_details"]["cached_tokens"]);
+        let written = n(&usage["input_tokens_details"]["cache_write_tokens"]);
+        let out = n(&usage["output_tokens"]);
+        let cost = self.rates(inp).map_or(0.0, |r| {
+            inp.saturating_sub(cached + written) as f64 * r.input
+                + cached as f64 * r.cached_input
+                + written as f64 * r.cache_write
+                + out as f64 * r.output
+        });
+        self.meta.input_tokens += inp;
+        self.meta.cached_tokens += cached;
+        self.meta.cache_write_tokens += written;
+        self.meta.output_tokens += out;
+        self.meta.cost_usd = ((self.meta.cost_usd + cost) * 1_000_000.0).round() / 1_000_000.0;
+        // Even a partial rewrite can cost more than many reads, so a miss ends it.
+        let hit = cached >= self.last_cache_tokens && written == 0 && out == 0;
+        self.journal(
+            "cache_keepalive",
+            json!({ "ok": true, "hit": hit, "input_tokens": inp, "cached_tokens": cached,
+                    "cache_write_tokens": written, "output_tokens": out, "cost_usd": cost }),
+        );
+        hit
     }
 
     async fn call_with_retry(&mut self) -> Result<NormalizedResponse, CallError> {
@@ -2049,7 +2228,7 @@ impl Agent {
                         wait_s,
                         reason: format!("sign-in refresh: {e}"),
                     });
-                    tokio::time::sleep(Duration::from_secs_f64(wait_s)).await;
+                    self.sleep_cancelable(wait_s).await?;
                     continue;
                 }
             };
@@ -2086,6 +2265,9 @@ impl Agent {
                 steer_rx: Some(self.steer_tx.clone()),
             };
 
+            let (body_sent, key) = providers::request_body(&params);
+            let traced = self.trace.request(&body_sent, key, self.meta.turn, auth::now_epoch());
+            self.last_wire = None;
             let t0 = Instant::now();
             match providers::send_model_call(&params).await {
                 Ok(resp) => {
@@ -2093,18 +2275,26 @@ impl Agent {
                         self.ws_disabled = true;
                     }
                     let lat = t0.elapsed().as_secs_f64();
-                    let _ = self.trace.record_call(
-                        auth::now_epoch(),
-                        self.meta.turn,
-                        "turn",
-                        &self.cfg.model,
-                        self.provider.as_str(),
-                        None,
-                        Some(&resp.output),
-                        None,
-                        lat,
-                    );
+                    if let Ok(n) = traced {
+                        let _ = self.trace.response(n, Ok(&resp.output), lat, auth::now_epoch());
+                    }
+                    for usage in &resp.earlier_usage {
+                        let earlier = NormalizedResponse { usage: usage.clone(), ..resp.clone() };
+                        self.apply_usage(&earlier, 0.0);
+                    }
                     self.apply_usage(&resp, lat);
+                    let details = &resp.usage["input_tokens_details"];
+                    let cached = details["cached_tokens"].as_u64().unwrap_or(0)
+                        + details["cache_write_tokens"].as_u64().unwrap_or(0);
+                    if self.provider == ProviderKind::Anthropic
+                        && resp.stop_reason.as_deref() == Some("tool_use")
+                        && cached > 0
+                        && !self.keepalive_off
+                    {
+                        self.last_wire = Some(body_sent);
+                        self.last_cache_tokens = cached;
+                        self.cache_t0 = t0;
+                    }
                     return Ok(resp);
                 }
                 Err(ProviderError::Cancelled) => return Err(CallError::Cancelled),
@@ -2115,22 +2305,15 @@ impl Agent {
                             (Some(*status), auth::error_code(body), body.clone(), *retry_after, false)
                         }
                         ProviderError::StreamFailure { code, body, retry_after } => {
-                            (None, code.clone(), body.clone(), *retry_after, false)
+                            let wait = retry_after.or_else(|| providers::body_retry_after(body));
+                            (None, code.clone(), body.clone(), wait, false)
                         }
                         ProviderError::Network(msg) => (None, None, msg.clone(), None, true),
                         other => (None, None, other.to_string(), None, false),
                     };
-                    let _ = self.trace.record_call(
-                        auth::now_epoch(),
-                        self.meta.turn,
-                        "turn",
-                        &self.cfg.model,
-                        self.provider.as_str(),
-                        None,
-                        None,
-                        Some(&body),
-                        lat,
-                    );
+                    if let Ok(n) = traced {
+                        let _ = self.trace.response(n, Err(&body), lat, auth::now_epoch());
+                    }
 
                     if status == Some(StatusCode::UNAUTHORIZED.as_u16()) && matches!(auth_mode.as_str(), "chatgpt" | "google") && !refreshed_once {
                         refreshed_once = true;
@@ -2172,6 +2355,9 @@ impl Agent {
                         }
                     }
 
+                    if is_conn && certificate_problem(&body) {
+                        return Err(CallError::Model { status: Some(0), code, body, retried_s: waited_s });
+                    }
                     if is_conn && refused_here(&body, &self.cfg.api_base) {
                         if req_attempt + 1 < LOCAL_REFUSED_TRIES {
                             req_attempt += 1;
@@ -2271,8 +2457,8 @@ impl Agent {
         }
         let timeout_s = args
             .get("timeout_s")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.cfg.bash_timeout_s)
+            .and_then(|t| t.as_f64().or_else(|| t.as_str()?.trim().parse().ok()))
+            .map_or(self.cfg.bash_timeout_s, |t| t as u64)
             .clamp(1, 86_400);
         let raw_env: HashMap<String, String> = std::env::vars().collect();
         let mut env = shellenv::filter_env(&raw_env, self.cfg.shell_environment_policy.as_ref());
@@ -2282,16 +2468,13 @@ impl Agent {
         );
         let cwd = PathBuf::from(&self.cfg.workdir);
 
-        match win::run_command_in_job(
-            &self.shell,
-            cmd,
-            &cwd,
-            &env,
-            timeout_s,
-            self.cfg.tool_output_max_chars,
-            out_file,
-            &self.cancel,
-        ) {
+        let (shell, script, out, cancel) =
+            (self.shell.clone(), cmd.to_string(), out_file.to_path_buf(), self.cancel.clone());
+        let max_chars = self.cfg.tool_output_max_chars;
+        let task = tokio::task::spawn_blocking(move || {
+            win::run_command_in_job(&shell, &script, &cwd, &env, timeout_s, max_chars, &out, &cancel)
+        });
+        match self.wait_command(task, timeout_s).await {
             Ok(outcome) => {
                 self.meta.bash_calls += 1;
                 if let Some(hook) = &self.post_bash_hook {
@@ -2367,6 +2550,202 @@ mod tests {
         let res = agent.execute_bash(&json!({ "command": "echo rust_agent_ok" }), &out_file).await;
         assert!(res.contains("rust_agent_ok"), "output was: {res}");
         assert!(res.contains("[exit 0"));
+    }
+
+    /// Serves one scripted reply per connection and keeps what was sent. A reply is sent as raw bytes; the last one
+    /// repeats. An empty reply leaves the request unanswered.
+    fn serve(replies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for (i, conn) in listener.incoming().enumerate() {
+                let mut conn = conn.unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 65536];
+                loop {
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw);
+                    let want = text.split_once("\r\n\r\n").map(|(head, _)| {
+                        let len = head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok())?
+                        });
+                        head.len() + 4 + len.unwrap_or(0)
+                    });
+                    if n == 0 || want.is_some_and(|w| raw.len() >= w) {
+                        break;
+                    }
+                }
+                log.lock().unwrap().push(String::from_utf8_lossy(&raw).into_owned());
+                let reply = replies.get(i).or(replies.last()).unwrap();
+                if reply.is_empty() {
+                    held.push(conn);
+                } else {
+                    let _ = conn.write_all(reply.as_bytes());
+                }
+            }
+        });
+        (base, seen)
+    }
+
+    fn http(kind: &str, body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n{body}")
+    }
+
+    fn chat_stream(delta: Value, finish: Option<&str>) -> String {
+        let chunk = json!({ "model": "m", "choices": [{ "delta": delta, "finish_reason": finish }] });
+        let done = if finish.is_some() { "data: [DONE]\n\n" } else { "" };
+        http("text/event-stream", &format!("data: {chunk}\n\n{done}"))
+    }
+
+    fn chat_call(name: &str, args: &str) -> String {
+        let call = json!({ "index": 0, "id": "c1", "function": { "name": name, "arguments": args } });
+        chat_stream(json!({ "tool_calls": [call] }), Some("tool_calls"))
+    }
+
+    fn scripted_agent(home: &Path, provider: &str, base: &str) -> Agent {
+        let mut agent = Agent::open(&home.join("sessions").join("s1")).unwrap();
+        agent.cfg.provider = provider.into();
+        agent.provider = ProviderKind::from_name(provider);
+        agent.cfg.api_base = base.into();
+        agent.cfg.auth = "none".into();
+        agent.cfg.workdir = home.to_string_lossy().into_owned();
+        agent
+    }
+
+    #[tokio::test]
+    async fn bad_tool_calls_reach_the_model_and_the_trace_rebuilds_each_request() {
+        let home = tempdir().unwrap();
+        let (base, seen) = serve(vec![
+            chat_call("bash", "{\"command\": \"echo one"),
+            chat_call("bash", "{\"cmd\": \"echo two\"}"),
+            chat_call("edit_file", "{}"),
+            chat_stream(json!({ "content": "done" }), Some("stop")),
+        ]);
+        let mut agent = scripted_agent(home.path(), providers::CHAT, &base);
+        assert_eq!(agent.run_turn("go", &[]).await.unwrap(), "done");
+        let transcript = serde_json::to_string(&agent.items).unwrap();
+        assert!(transcript.contains("arguments are not valid JSON"));
+        assert!(transcript.contains("missing or invalid argument(s) command"));
+        assert!(transcript.contains("unknown tool edit_file"));
+        assert_eq!(agent.meta.bash_calls, 0);
+
+        let reader = crate::calltrace::Reader::open(&agent.dir);
+        let sent = seen.lock().unwrap();
+        assert_eq!(reader.requests.len(), 4);
+        for (n, raw) in reader.requests.keys().zip(sent.iter()) {
+            let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(reader.body(*n).unwrap(), body);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_chat_stream_is_retried() {
+        let home = tempdir().unwrap();
+        let (base, seen) = serve(vec![
+            chat_stream(json!({ "content": "half an ans" }), None),
+            chat_stream(json!({ "content": "whole" }), Some("stop")),
+        ]);
+        let mut agent = scripted_agent(home.path(), providers::CHAT, &base);
+        assert_eq!(agent.run_turn("go", &[]).await.unwrap(), "whole");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancel_works_while_the_service_is_silent() {
+        let home = tempdir().unwrap();
+        let (base, _seen) = serve(vec![String::new()]);
+        let mut agent = scripted_agent(home.path(), providers::CHAT, &base);
+        let cancel = agent.cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            cancel.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        agent.run_turn("go", &[]).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn a_command_keeps_the_anthropic_cache_warm() {
+        let home = tempdir().unwrap();
+        let event = |v: Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap());
+        let reply = |block: Value, delta: Value, stop: &str| {
+            let usage = json!({ "input_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 90000 });
+            let text: String = [
+                json!({ "type": "message_start", "message": { "model": "m", "usage": usage } }),
+                json!({ "type": "content_block_start", "index": 0, "content_block": block }),
+                json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({ "type": "message_delta", "delta": { "stop_reason": stop }, "usage": { "output_tokens": 3 } }),
+                json!({ "type": "message_stop" }),
+            ]
+            .into_iter()
+            .map(event)
+            .collect();
+            http("text/event-stream", &text)
+        };
+        let args = json!({ "command": "ping -n 3 127.0.0.1" }).to_string();
+        let (base, seen) = serve(vec![
+            reply(
+                json!({ "type": "tool_use", "id": "t1", "name": "bash", "input": {} }),
+                json!({ "type": "input_json_delta", "partial_json": args }),
+                "tool_use",
+            ),
+            http("application/json", r#"{"usage":{"input_tokens":5,"cache_read_input_tokens":90000,"output_tokens":0}}"#),
+            reply(json!({ "type": "text", "text": "" }), json!({ "type": "text_delta", "text": "ok" }), "end_turn"),
+        ]);
+        std::env::set_var("FREEHAND_TEST_KEEPALIVE_KEY", "k");
+        let mut agent = scripted_agent(home.path(), providers::ANTHROPIC, &base);
+        agent.cfg.model = "claude-opus-5-5".into();
+        agent.cfg.auth = "api_key".into();
+        agent.cfg.api_key_env = Some("FREEHAND_TEST_KEEPALIVE_KEY".into());
+        agent.cfg.cache_keepalive_s = Some(0.5);
+        agent.cfg.cache_keepalive_max = Some(1);
+        assert_eq!(agent.run_turn("go", &[]).await.unwrap(), "ok");
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert!(sent[1].contains("\"max_tokens\":0"), "the refresh must ask for no output");
+        assert_eq!(agent.meta.cached_tokens, 90_000);
+    }
+
+    #[test]
+    fn a_service_key_stays_with_its_own_address() {
+        let mut cfg = AgentConfig::default();
+        assert_eq!(cfg.key_env(), Some("OPENAI_API_KEY"));
+        cfg.api_base = "http://127.0.0.1:8000/v1".into();
+        assert_eq!(cfg.key_env(), None);
+        cfg.api_key_env = Some("LOCAL_KEY".into());
+        assert_eq!(cfg.key_env(), Some("LOCAL_KEY"));
+        cfg = AgentConfig { provider: providers::ANTHROPIC.into(), ..AgentConfig::default() };
+        assert_eq!(cfg.key_env(), None, "an Anthropic config that still has OpenAI's address");
+    }
+
+    #[test]
+    fn a_wrong_session_config_is_reported_and_a_partial_one_takes_defaults() {
+        let cfg = AgentConfig::from_json(r#"{"model":"m","max_turns":null,"stream":null}"#).unwrap();
+        assert_eq!((cfg.model.as_str(), cfg.max_turns, cfg.stream), ("m", None, true));
+        assert_eq!(cfg.compaction.keep_recent_tokens, 20_000);
+        assert!(AgentConfig::from_json("{\"model\": ").is_err());
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("config.json"), r#"{"model": 5}"#).unwrap();
+        assert!(Agent::open(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_withdrawn_message_is_not_steered_in() {
+        let dir = tempdir().unwrap();
+        let mut agent = Agent::open(dir.path()).unwrap();
+        agent.steerable = true;
+        agent.queue_message("wait".into());
+        assert_eq!(agent.steer_tx.lock().unwrap().len(), 1);
+        assert!(agent.unqueue_message("wait"));
+        assert!(agent.steer_tx.lock().unwrap().is_empty());
     }
 
     #[test]

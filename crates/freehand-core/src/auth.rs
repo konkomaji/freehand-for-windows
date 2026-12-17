@@ -75,23 +75,34 @@ pub fn random_urlsafe(len: usize) -> String {
     b64url(&buf)
 }
 
+/// Trusts every certificate in the PEM file at `path` (`SSL_CERT_FILE`). A file that cannot be used is an error: it
+/// would otherwise show up later as a certificate problem of the service.
+fn add_ca_file(builder: reqwest::ClientBuilder, path: &str) -> Result<reqwest::ClientBuilder, AuthError> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok(builder);
+    }
+    let bad = |why: String| AuthError::Temporary(format!("SSL_CERT_FILE={path} cannot be used: {why}"));
+    let pem = fs::read(path).map_err(|e| bad(e.to_string()))?;
+    let certs = Certificate::from_pem_bundle(&pem).map_err(|e| bad(e.to_string()))?;
+    if certs.is_empty() {
+        return Err(bad("it holds no PEM certificate".into()));
+    }
+    Ok(certs.into_iter().fold(builder, |b, c| b.add_root_certificate(c)))
+}
+
 /// Builds a `reqwest::Client` respecting `SSL_CERT_FILE` (for corporate/proxy CAs on Windows) and `USER_AGENT`.
 pub fn build_http_client(timeout: Duration) -> Result<Client, AuthError> {
-    let mut builder = Client::builder()
+    build_http_client_with(timeout, reqwest::redirect::Policy::default())
+}
+
+pub fn build_http_client_with(timeout: Duration, redirects: reqwest::redirect::Policy) -> Result<Client, AuthError> {
+    let builder = Client::builder()
         .user_agent(USER_AGENT)
         .timeout(timeout)
+        .redirect(redirects)
         .connect_timeout(Duration::from_secs(30));
-    if let Ok(ca_path) = std::env::var("SSL_CERT_FILE") {
-        let trimmed = ca_path.trim();
-        if !trimmed.is_empty() {
-            if let Ok(pem) = fs::read(trimmed) {
-                if let Ok(cert) = Certificate::from_pem(&pem) {
-                    builder = builder.add_root_certificate(cert);
-                }
-            }
-        }
-    }
-    builder
+    add_ca_file(builder, &std::env::var("SSL_CERT_FILE").unwrap_or_default())?
         .build()
         .map_err(|e| AuthError::Temporary(format!("failed to build HTTP client: {e}")))
 }
@@ -108,18 +119,10 @@ pub fn shared_http_client() -> Result<Client, AuthError> {
             return Ok(c.clone());
         }
     }
-    let mut builder = Client::builder()
+    let builder = Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(Duration::from_secs(30));
-    let trimmed = cur_ca.trim();
-    if !trimmed.is_empty() {
-        if let Ok(pem) = fs::read(trimmed) {
-            if let Ok(cert) = Certificate::from_pem(&pem) {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-    }
-    let client = builder
+    let client = add_ca_file(builder, &cur_ca)?
         .build()
         .map_err(|e| AuthError::Temporary(format!("failed to build shared HTTP client: {e}")))?;
     guard.0 = cur_ca;
@@ -835,7 +838,8 @@ pub async fn google_access_token(force_refresh: bool) -> Result<String, AuthErro
     // Fallback to `gcloud auth application-default print-access-token` for GCE / Workload Identity / non-JSON setups
     let res = tokio::task::spawn_blocking(|| {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("gcloud")
+        // The Cloud SDK installs a batch file, which Windows does not find under the bare name.
+        std::process::Command::new("gcloud.cmd")
             .args(["auth", "application-default", "print-access-token"])
             .creation_flags(0x0800_0000)
             .output()
@@ -911,6 +915,16 @@ pub async fn list_models(token: Option<&str>, api_base: &str) -> Result<Vec<(Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unusable_ca_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("ca.pem");
+        fs::write(&empty, "not a certificate").unwrap();
+        assert!(add_ca_file(Client::builder(), "").is_ok());
+        assert!(add_ca_file(Client::builder(), &empty.to_string_lossy()).is_err());
+        assert!(add_ca_file(Client::builder(), "C:/no/such/ca.pem").is_err());
+    }
     use tempfile::tempdir;
 
     #[test]

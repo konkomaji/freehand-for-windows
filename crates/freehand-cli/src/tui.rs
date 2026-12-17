@@ -19,6 +19,7 @@ use crossterm::event::{
 use crossterm::terminal::{self, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute, queue};
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use freehand_core::agent::{Agent, AgentConfig, AgentEvent, QueuedInbox, SessionMeta};
@@ -32,13 +33,15 @@ use freehand_winpty::{attachments, clipboard, inputs};
 
 use crate::meter::{self, SlamStage};
 use crate::render::{self, CommandEntry, LogBlock};
+use crate::routes::{self, Choice, Route};
 use crate::style::{self, Palette};
+use crate::turns;
 
 const MAX_EXIT_SCROLLBACK_LINES: usize = 5000;
 
 const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands and keyboard shortcuts"),
-    ("/diff", "show file changes since last message (/diff all: whole session)"),
+    ("/diff", "show file changes since last message (/diff all: whole session, /diff PATH: one file or folder)"),
     ("/undo", "restore files changed in the last turn"),
     ("/rewind", "rewind conversation & files to an earlier turn"),
     ("/copy", "copy reply (/copy N or /copy code) to clipboard"),
@@ -59,13 +62,24 @@ const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("/login", "configure API key or ChatGPT login"),
     ("/logout", "remove saved credentials"),
     ("/install", "install freehand onto Windows PATH"),
-    ("/mcp", "list MCP servers and inspect tools"),
+    ("/mcp", "list configured MCP servers"),
     ("/skills", "list available skills"),
     ("/quit", "exit Freehand"),
 ];
 
+/// Commands that change the session the model is working in: they wait for the end of the turn.
+const WAITS_FOR_TURN: &[&str] = &[
+    "/undo", "/rewind", "/new", "/clear", "/resume", "/fork", "/branch", "/model", "/effort", "/login", "/logout",
+    "/context",
+];
+
+/// How long a message in the footer stays, and how long "press again" counts.
+const FLASH: Duration = Duration::from_secs(3);
+
 struct ScreenGuard {
     mouse: bool,
+    /// Another program has drawn on the screen, so the next frame is painted whole.
+    repaint: bool,
     final_scrollback: Vec<String>,
 }
 
@@ -81,8 +95,27 @@ impl ScreenGuard {
         }
         Ok(Self {
             mouse,
+            repaint: false,
             final_scrollback: Vec::new(),
         })
+    }
+
+    /// Lends the terminal to `run` (an editor) and takes it back.
+    fn suspend<T>(&mut self, run: impl FnOnce() -> T) -> T {
+        let mut out = io::stdout();
+        let _ = execute!(out, DisableBracketedPaste);
+        let _ = execute!(out, DisableMouseCapture);
+        let _ = execute!(out, LeaveAlternateScreen, cursor::Show);
+        let _ = terminal::disable_raw_mode();
+        let got = run();
+        let _ = terminal::enable_raw_mode();
+        let _ = execute!(out, EnterAlternateScreen, EnableBracketedPaste);
+        win::set_conhost_quick_edit(!self.mouse);
+        if self.mouse {
+            let _ = execute!(out, EnableMouseCapture);
+        }
+        self.repaint = true;
+        got
     }
 
     fn set_mouse(&mut self, on: bool) {
@@ -118,35 +151,22 @@ impl Drop for ScreenGuard {
 #[derive(Clone)]
 struct SharedAgentState {
     dir: PathBuf,
+    /// The session's folder: where its commands run and its snapshots are taken.
+    cwd: PathBuf,
     cfg: AgentConfig,
     meta: SessionMeta,
     session_id: String,
-    fresh: bool,
 }
 
+type Images = Vec<(String, Vec<u8>)>;
+
 enum WorkerCmd {
-    RunTurn {
-        text: String,
-        images: Vec<(String, Vec<u8>)>,
-        pre_turn_context: bool,
-    },
-    SwitchModel {
-        model: String,
-        api_base: String,
-        provider: String,
-        api_key_env: Option<String>,
-        auth: String,
-        effort: String,
-        context_window: Option<u64>,
-    },
+    RunTurn { text: String, images: Images },
+    SwitchModel { route: Route, effort: String, context_window: Option<u64> },
     SetEffort(String),
-    Undo {
-        force: bool,
-    },
-    RewindTo {
-        turn_index: usize,
-        force: bool,
-    },
+    PlanUndo { force: bool },
+    Undo { force: bool },
+    RewindTo { turn_index: usize, force: bool },
     ShareShellNote(String),
     SetTrust(bool),
     ForkSession,
@@ -158,94 +178,181 @@ enum WorkerCmd {
 
 type UndoInfo = (String, Vec<(String, String)>);
 
-enum WorkerEv {
-    Agent(AgentEvent),
-    TurnDone {
-        reply: Result<String, String>,
-        state: SharedAgentState,
-    },
-    StateSync(SharedAgentState),
-    UndoResult {
-        res: Result<Option<UndoInfo>, SnapshotError>,
-    },
-    RewindResult {
-        turn_index: usize,
-        res: Result<(usize, Vec<(String, String)>), SnapshotError>,
-        state: SharedAgentState,
-    },
-    Forked {
-        res: Result<(PathBuf, SharedAgentState), String>,
-    },
-    Note {
-        text: String,
-        warn: bool,
-    },
+struct Rewound {
+    /// The labels of the messages that are gone, oldest first.
+    removed: Vec<String>,
+    /// The message gone back to, as it was written.
+    text: String,
+    files: usize,
 }
 
-fn snap_state(ag: &Agent, _cwd: &Path) -> SharedAgentState {
+enum WorkerEv {
+    Agent(AgentEvent),
+    TurnDone { reply: Result<String, String>, state: Box<SharedAgentState> },
+    StateSync(Box<SharedAgentState>),
+    UndoPlan { res: Result<Option<UndoInfo>, SnapshotError>, force: bool },
+    UndoResult { res: Result<Option<UndoInfo>, SnapshotError> },
+    RewindResult { turn_index: usize, res: Result<Rewound, SnapshotError>, state: Box<SharedAgentState> },
+    /// Another session is open. A fork goes on with the conversation that is on the screen.
+    Opened { res: Result<Box<SharedAgentState>, String>, forked: bool },
+    Note { text: String, warn: bool },
+}
+
+fn snap_state(ag: &Agent, cwd: &Path) -> Box<SharedAgentState> {
     let sid = ag
         .dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| ag.meta.session_id.clone());
-    SharedAgentState {
+    Box::new(SharedAgentState {
         dir: ag.dir.clone(),
+        cwd: cwd.to_path_buf(),
         cfg: ag.cfg.clone(),
         meta: ag.meta.clone(),
         session_id: sid,
-        fresh: ag.items.is_empty(),
+    })
+}
+
+/// The folder a session works in: its own, or `fallback` when that is gone.
+fn session_cwd(ag: &Agent, fallback: &Path) -> PathBuf {
+    let own = PathBuf::from(&ag.cfg.workdir);
+    if own.is_dir() {
+        own
+    } else {
+        fallback.to_path_buf()
     }
+}
+
+/// What the interface keeps while sessions come and go.
+#[derive(Clone, Default)]
+struct Wiring {
+    cancel: Arc<AtomicBool>,
+    inbox: QueuedInbox,
+    steer_tx: Arc<Mutex<Vec<String>>>,
+}
+
+/// The worker's hold on the session that is open.
+struct Link {
+    cwd: PathBuf,
+    snaps: Snapshots,
+    flush: mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Link {
+    /// Connects an agent to the interface. Every session goes through here: the first, and those of /new, /fork and
+    /// /resume.
+    fn adopt(ag: &mut Agent, cwd: PathBuf, wiring: &Wiring, ev_tx: &mpsc::UnboundedSender<WorkerEv>) -> Self {
+        ag.cancel = wiring.cancel.clone();
+        ag.inbox = wiring.inbox.clone();
+        ag.steer_tx = wiring.steer_tx.clone();
+        ag.steerable = true;
+        hooks::attach(ag, &session::load_settings(), &cwd);
+
+        let mut events = ag.observer.subscribe();
+        let ev_tx = ev_tx.clone();
+        let (flush, mut flushed) = mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+        // Ends when the agent, which holds the sender, is dropped.
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    ev = events.recv() => match ev {
+                        Ok(ev) => {
+                            let _ = ev_tx.send(WorkerEv::Agent(ev));
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    },
+                    Some(done) = flushed.recv() => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        Self { snaps: Snapshots::new(&ag.dir, &cwd), cwd, flush }
+    }
+
+    /// Waits until everything the agent has reported so far is on its way to the interface.
+    async fn flush(&self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.flush.send(tx).is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+fn file_list(files: &[(String, String)]) -> String {
+    let mut out = files.iter().take(20).map(|(_, p)| p.as_str()).collect::<Vec<_>>().join(", ");
+    if files.len() > 20 {
+        out.push_str(&format!(" and {} more", files.len() - 20));
+    }
+    out
+}
+
+fn files_text(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
+
+/// Puts the files and the conversation back to before the message of snapshot `turn_index`.
+fn rewind(ag: &mut Agent, snaps: &Snapshots, turn_index: usize, force: bool) -> Result<Rewound, SnapshotError> {
+    ag.sync_transcript_edits("between turns");
+    let entries = snaps.entries();
+    let Some(target) = entries.get(turn_index) else {
+        return Err(SnapshotError::Failed("that message has no snapshot any more".into()));
+    };
+    let later = entries[turn_index + 1..].iter().filter(|e| e.label == target.label).count();
+    let at = turns::recorded_at(&ag.dir, &target.commit);
+    let Some(cut) = turns::cut_point(&ag.items, at, &target.label, later) else {
+        return Err(SnapshotError::Failed(
+            "that message is no longer in the transcript (it was compacted or edited out)".into(),
+        ));
+    };
+    let restored = snaps.restore_to(&target.commit, target.end.as_deref(), force)?;
+    let _ = win::atomic_write_json(
+        &snaps.index_path,
+        &serde_json::to_value(&entries[..turn_index]).unwrap_or(json!([])),
+    );
+    turns::forget_from(&ag.dir, &target.commit);
+    let text = ag.items[cut..].iter().find_map(turns::message_text).unwrap_or_default();
+    ag.items.truncate(cut);
+    let _ = ag.save_transcript();
+    let _ = ag.save_meta();
+    ag.journal("rewind", json!({ "user_index": turn_index }));
+    Ok(Rewound {
+        removed: entries[turn_index..].iter().map(|e| e.label.clone()).collect(),
+        text,
+        files: restored.len(),
+    })
 }
 
 fn spawn_agent_worker(
     mut ag: Agent,
     cwd: PathBuf,
-    cancel: Arc<AtomicBool>,
-    inbox: QueuedInbox,
-    steer_tx: Arc<Mutex<Vec<String>>>,
+    wiring: Wiring,
 ) -> (mpsc::UnboundedSender<WorkerCmd>, mpsc::UnboundedReceiver<WorkerEv>) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<WorkerCmd>();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<WorkerEv>();
-
-    ag.cancel = cancel;
-    ag.inbox = inbox;
-    ag.steer_tx = steer_tx;
-    ag.steerable = true;
-
-    let mut snaps = Snapshots::new(&ag.dir, &cwd);
-    let mut rx = ag.observer.subscribe();
-    let fwd_tx = ev_tx.clone();
-    tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
-            let _ = fwd_tx.send(WorkerEv::Agent(ev));
-        }
-    });
+    let mut link = Link::adopt(&mut ag, cwd, &wiring, &ev_tx);
 
     tokio::spawn(async move {
         while let Some(cmd) = cmd_rx.recv().await {
             match cmd {
-                WorkerCmd::RunTurn {
-                    text,
-                    images,
-                    pre_turn_context,
-                } => {
+                WorkerCmd::RunTurn { text, images } => {
                     let trusted = ag.cfg.project_instructions == Some(true);
-                    let full_text = if pre_turn_context && ag.items.is_empty() {
-                        format!("{}{}", session::context_block(&cwd, trusted), text)
+                    let full_text = if turns::needs_context(&ag.items) {
+                        format!("{}{}", session::context_block(&link.cwd, trusted), text)
                     } else {
                         text.clone()
                     };
-                    let start_commit = snaps
-                        .checkpoint(text.lines().next().unwrap_or("turn"))
-                        .ok()
-                        .flatten();
+                    let start_commit = link.snaps.checkpoint(&turns::label(&text)).ok().flatten();
+                    turns::record(&ag.dir, ag.items.len(), start_commit.as_deref(), &text);
                     let img_refs: Vec<(&str, &[u8])> = images
                         .iter()
                         .map(|(n, b)| (n.as_str(), b.as_slice()))
                         .collect();
                     let reply = ag.run_turn(&full_text, &img_refs).await;
                     if let Some(c) = start_commit {
-                        let _ = snaps.finish(&c);
+                        let _ = link.snaps.finish(&c);
                     }
                     if let Ok(ref rep) = reply {
                         if ag.meta.turn <= 1 {
@@ -258,167 +365,102 @@ fn spawn_agent_worker(
                             });
                         }
                     }
-                    let _ = ev_tx.send(WorkerEv::TurnDone {
-                        reply,
-                        state: snap_state(&ag, &cwd),
-                    });
+                    link.flush().await;
+                    let _ = ev_tx.send(WorkerEv::TurnDone { reply, state: snap_state(&ag, &link.cwd) });
                 }
-                WorkerCmd::SwitchModel {
-                    model,
-                    api_base,
-                    provider,
-                    api_key_env,
-                    auth,
-                    effort,
-                    context_window,
-                } => {
+                WorkerCmd::SwitchModel { route, effort, context_window } => {
                     let _ = ag.switch_api(
-                        &model,
-                        &provider,
-                        &api_base,
-                        api_key_env,
-                        &auth,
+                        &route.model,
+                        &route.provider,
+                        &route.api_base,
+                        route.api_key_env,
+                        &route.auth,
                         ag.cfg.accounts.clone(),
                     );
                     ag.cfg.reasoning_effort = effort;
                     ag.cfg.context_window = context_window;
-                    if let Ok(js) = serde_json::to_value(&ag.cfg) {
-                        let _ = win::atomic_write_json(&ag.dir.join("config.json"), &js);
-                    }
-                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                    let _ = ag.save_config();
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &link.cwd)));
                 }
                 WorkerCmd::SetEffort(eff) => {
                     ag.cfg.reasoning_effort = eff;
-                    if let Ok(js) = serde_json::to_value(&ag.cfg) {
-                        let _ = win::atomic_write_json(&ag.dir.join("config.json"), &js);
+                    let _ = ag.save_config();
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &link.cwd)));
+                }
+                WorkerCmd::PlanUndo { force } => {
+                    if let Some(off) = &link.snaps.disabled {
+                        let _ = ev_tx.send(WorkerEv::Note { text: off.clone(), warn: true });
+                        continue;
                     }
-                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                    let res = match link.snaps.entries().pop() {
+                        Some(last) => link.snaps.changes_since(&last.commit).map(|files| Some((last.label, files))),
+                        None => Ok(None),
+                    };
+                    if matches!(&res, Ok(Some((_, files))) if files.is_empty()) {
+                        let _ = link.snaps.undo(false); // nothing to restore: the next /undo goes further back
+                    }
+                    let _ = ev_tx.send(WorkerEv::UndoPlan { res, force });
                 }
                 WorkerCmd::Undo { force } => {
-                    let res = snaps.undo(force).map(|opt| opt.map(|(e, f)| (e.label, f)));
+                    let res = link.snaps.undo(force).map(|opt| opt.map(|(e, f)| (e.label, f)));
+                    if let Ok(Some((label, files))) = &res {
+                        ag.notes.push(format!(
+                            "[harness] the user undid the file changes made since their message “{label}”; these files \
+                             are back to their earlier state: {}.",
+                            file_list(files)
+                        ));
+                    }
                     let _ = ev_tx.send(WorkerEv::UndoResult { res });
                 }
                 WorkerCmd::RewindTo { turn_index, force } => {
-                    let entries = snaps.entries();
-                    let outcome: Result<(usize, Vec<(String, String)>), SnapshotError> =
-                        if let Some(target) = entries.get(turn_index) {
-                            match snaps.restore_to(&target.commit, target.end.as_deref(), force) {
-                                Ok(restored) => {
-                                    // Truncate snapshots & transcript back cleanly
-                                    let kept = entries[..turn_index].to_vec();
-                                    let _ = win::atomic_write_json(
-                                        &snaps.index_path,
-                                        &serde_json::to_value(&kept).unwrap_or(json!([])),
-                                    );
-                                    let mut cut = ag.items.len();
-                                    let mut seen_u = 0usize;
-                                    for (idx, it) in ag.items.iter().enumerate() {
-                                        if it.get("role").and_then(Value::as_str) == Some("user")
-                                            && !providers::user_item_text(it).starts_with("[harness]")
-                                        {
-                                            if seen_u == turn_index {
-                                                cut = idx;
-                                                break;
-                                            }
-                                            seen_u += 1;
-                                        }
-                                    }
-                                    ag.items.truncate(cut);
-                                    let _ = ag.save_transcript();
-                                    ag.meta.turn = turn_index as u64;
-                                    let _ = ag.save_meta();
-                                    ag.journal("rewind", json!({ "user_index": turn_index }));
-                                    Ok((turn_index, restored))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else {
-                            Ok((turn_index, Vec::new()))
-                        };
-                    let _ = ev_tx.send(WorkerEv::RewindResult {
-                        turn_index,
-                        res: outcome,
-                        state: snap_state(&ag, &cwd),
-                    });
+                    let res = rewind(&mut ag, &link.snaps, turn_index, force);
+                    let state = snap_state(&ag, &link.cwd);
+                    let _ = ev_tx.send(WorkerEv::RewindResult { turn_index, res, state });
                 }
                 WorkerCmd::ShareShellNote(note) => {
-                    let prov = ag.provider;
-                    ag.items.push(providers::user_item(prov, &note, &[]));
-                    let _ = ag.save_transcript();
-                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                    if let Err(e) = ag.add_user_context(&note) {
+                        let _ = ev_tx.send(WorkerEv::Note {
+                            text: format!("The command's output was not shared with the model: {e}"),
+                            warn: true,
+                        });
+                    }
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &link.cwd)));
                 }
                 WorkerCmd::SetTrust(trusted) => {
-                    let _ = session::set_trust(&cwd, trusted);
+                    let _ = session::set_trust(&link.cwd, trusted);
                     ag.cfg.project_instructions = Some(trusted);
-                    if let Ok(js) = serde_json::to_value(&ag.cfg) {
-                        let _ = win::atomic_write_json(&ag.dir.join("config.json"), &js);
-                    }
-                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                    let _ = ag.save_config();
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &link.cwd)));
                     let _ = ev_tx.send(WorkerEv::Note {
                         text: if trusted {
-                            format!("Trusted project folder: {}", cwd.display())
+                            format!("Trusted project folder: {}", link.cwd.display())
                         } else {
-                            format!("Project instructions disabled for {}", cwd.display())
+                            format!("Project instructions disabled for {}", link.cwd.display())
                         },
                         warn: !trusted,
                     });
                 }
-                WorkerCmd::ForkSession => {
-                    let res = session::fork(&ag.dir, Some(&ag.items), None)
-                        .map_err(|e| e.to_string())
-                        .and_then(|nd| Agent::open(&nd).map_err(|e| e.to_string()).map(|na| (nd, na)));
-                    match res {
-                        Ok((nd, mut na)) => {
-                            na.cancel = ag.cancel.clone();
-                            na.inbox = ag.inbox.clone();
-                            na.steerable = true;
-                            ag = na;
-                            snaps = Snapshots::new(&ag.dir, &cwd);
-                            let _ = ev_tx.send(WorkerEv::Forked {
-                                res: Ok((nd, snap_state(&ag, &cwd))),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send(WorkerEv::Forked { res: Err(e) });
-                        }
+                cmd @ (WorkerCmd::ForkSession | WorkerCmd::NewSession | WorkerCmd::OpenSession(_)) => {
+                    let forked = matches!(cmd, WorkerCmd::ForkSession);
+                    if forked && ag.items.is_empty() {
+                        let _ = ev_tx.send(WorkerEv::Note {
+                            text: "Nothing to fork yet: send a message first.".into(),
+                            warn: false,
+                        });
+                        continue;
                     }
-                }
-                WorkerCmd::NewSession => {
-                    let res = session::create(Some(&cwd), true, None, None)
-                        .map_err(|e| e.to_string())
-                        .and_then(|nd| Agent::open(&nd).map_err(|e| e.to_string()).map(|na| (nd, na)));
-                    match res {
-                        Ok((nd, mut na)) => {
-                            na.cancel = ag.cancel.clone();
-                            na.inbox = ag.inbox.clone();
-                            na.steerable = true;
-                            ag = na;
-                            snaps = Snapshots::new(&ag.dir, &cwd);
-                            let _ = ev_tx.send(WorkerEv::Forked {
-                                res: Ok((nd, snap_state(&ag, &cwd))),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send(WorkerEv::Forked { res: Err(e) });
-                        }
-                    }
-                }
-                WorkerCmd::OpenSession(target_dir) => {
-                    match Agent::open(&target_dir) {
-                        Ok(mut na) => {
-                            na.cancel = ag.cancel.clone();
-                            na.inbox = ag.inbox.clone();
-                            na.steerable = true;
-                            ag = na;
-                            snaps = Snapshots::new(&ag.dir, &cwd);
-                            let _ = ev_tx.send(WorkerEv::Forked {
-                                res: Ok((target_dir, snap_state(&ag, &cwd))),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send(WorkerEv::Forked { res: Err(e.to_string()) });
-                        }
-                    }
+                    let dir = match cmd {
+                        WorkerCmd::OpenSession(dir) => Ok(dir),
+                        WorkerCmd::NewSession => session::create(Some(&link.cwd), true, None, None),
+                        _ => session::fork(&ag.dir, Some(&ag.items), None),
+                    };
+                    let res = dir.and_then(|dir| Agent::open(&dir)).map_err(|e| e.to_string()).map(|opened| {
+                        ag = opened;
+                        let cwd = session_cwd(&ag, &link.cwd);
+                        link = Link::adopt(&mut ag, cwd, &wiring, &ev_tx);
+                        snap_state(&ag, &link.cwd)
+                    });
+                    let _ = ev_tx.send(WorkerEv::Opened { res, forked });
                 }
                 WorkerCmd::SaveTitle(title) => {
                     let _ = session::set_title(&ag.dir, &title);
@@ -430,13 +472,160 @@ fn spawn_agent_worker(
                 WorkerCmd::SyncEdits => {
                     ag.sync_transcript_edits("manual edit");
                     let _ = ag.save_meta();
-                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &cwd)));
+                    let _ = ev_tx.send(WorkerEv::StateSync(snap_state(&ag, &link.cwd)));
                 }
             }
         }
     });
 
     (cmd_tx, ev_rx)
+}
+
+/// A `!command` that is running. Its output is kept here as well as in its block, so sharing does not depend on what
+/// else is on the screen.
+struct ShellJob {
+    id: u64,
+    command: String,
+    shared: bool,
+    lines: Vec<String>,
+    line_rx: mpsc::UnboundedReceiver<String>,
+    exit_rx: tokio::sync::oneshot::Receiver<i32>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ShellJob {
+    fn start(id: u64, command: String, shared: bool, cwd: &Path) -> Self {
+        let (line_tx, line_rx) = mpsc::unbounded_channel();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (run, dir, stop) = (command.clone(), cwd.to_path_buf(), cancel.clone());
+        tokio::task::spawn_blocking(move || {
+            let _ = exit_tx.send(inputs::run_shell_streamed(&run, &dir, line_tx, stop));
+        });
+        Self { id, command, shared, lines: Vec::new(), line_rx, exit_rx, cancel }
+    }
+
+    /// Takes in what the command wrote since the last call and shows it in its block. Returns the exit code once it
+    /// has ended, and the index of the block that changed.
+    fn poll(&mut self, blocks: &mut [LogBlock]) -> (Option<i32>, Option<usize>) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        // Asked first: once the command has ended, all of its lines are in the channel.
+        let exit = match self.exit_rx.try_recv() {
+            Ok(code) => Some(code),
+            Err(TryRecvError::Closed) => Some(1),
+            Err(TryRecvError::Empty) => None,
+        };
+        let seen = self.lines.len();
+        while let Ok(line) = self.line_rx.try_recv() {
+            self.lines.push(line);
+        }
+        if exit.is_none() && self.lines.len() == seen {
+            return (None, None);
+        }
+        self.shared &= !self.cancel.load(Ordering::SeqCst);
+        let at = blocks.iter().rposition(|b| matches!(b, LogBlock::ShellRun { id, .. } if *id == self.id));
+        if let Some(LogBlock::ShellRun { lines, exit_code, shared, .. }) = at.map(|i| &mut blocks[i]) {
+            lines.extend_from_slice(&self.lines[seen..]);
+            *exit_code = exit;
+            *shared = self.shared;
+        }
+        (exit, at)
+    }
+}
+
+/// The conversation as lines, kept between frames. A block is drawn once, until it or one before it changes.
+#[derive(Default)]
+struct LogCache {
+    key: (usize, bool, String, bool),
+    lines: Vec<String>,
+    snippets: Vec<String>,
+    /// Where each block's lines and code snippets begin.
+    starts: Vec<(usize, usize)>,
+}
+
+impl LogCache {
+    fn invalidate(&mut self, from: usize) {
+        if let Some(&(lines, snippets)) = self.starts.get(from) {
+            self.lines.truncate(lines);
+            self.snippets.truncate(snippets);
+            self.starts.truncate(from);
+        }
+    }
+
+    fn update(&mut self, blocks: &[LogBlock], pal: &Palette) {
+        self.invalidate(blocks.len());
+        for block in &blocks[self.starts.len()..] {
+            self.starts.push((self.lines.len(), self.snippets.len()));
+            let (cols, expanded, thinking, _) = &self.key;
+            self.lines.extend(render::render_block(block, *cols, *expanded, thinking, pal, &mut self.snippets));
+        }
+    }
+}
+
+/// A message waiting for the model: the text it will get, and what the person typed.
+struct Queued {
+    sent: String,
+    typed: String,
+}
+
+/// Takes everything the model has not read out of the queue, so that nothing is sent later without being seen.
+fn take_inbox(wiring: &Wiring) -> Vec<(String, Images)> {
+    wiring.steer_tx.lock().unwrap().clear();
+    wiring.inbox.lock().unwrap().drain(..).collect()
+}
+
+/// Takes the last queued message back, if the model has not read it.
+fn take_back(wiring: &Wiring, queued: &mut Vec<Queued>) -> Option<(String, Images)> {
+    let sent = &queued.last()?.sent;
+    // A message that has left `steer_tx` is already on the wire, though the inbox holds it until the reply ends.
+    let mut steer = wiring.steer_tx.lock().unwrap();
+    let mut inbox = wiring.inbox.lock().unwrap();
+    let at = inbox.iter().rposition(|(text, _)| text == sent)?;
+    if inbox[at].1.is_empty() && !sent.trim().is_empty() {
+        let waiting = steer.iter().rposition(|t| t == sent)?;
+        steer.remove(waiting);
+    }
+    let (_, images) = inbox.remove(at)?;
+    queued.pop().map(|q| (q.typed, images))
+}
+
+/// Where the screen's conversation is cut after a rewind: each removed message is looked for from the end.
+fn screen_cut(blocks: &[LogBlock], removed: &[String]) -> usize {
+    removed.iter().rev().fold(blocks.len(), |keep, name| {
+        let same = |b: &LogBlock| matches!(b, LogBlock::User { text, .. } if turns::label(text) == *name);
+        blocks[..keep].iter().rposition(same).unwrap_or(keep)
+    })
+}
+
+/// The lines that hold `query`, newest first.
+fn find_lines(lines: &[String], query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = query.to_lowercase();
+    let holds = |line: &String| style::clean_text(line).to_lowercase().contains(&query);
+    lines.iter().enumerate().rev().filter(|(_, line)| holds(line)).map(|(i, _)| i).collect()
+}
+
+/// Moves finished steps from the live area into the conversation.
+fn settle_steps(blocks: &mut Vec<LogBlock>, group: &mut Option<Vec<CommandEntry>>, thinking: &mut String) {
+    if let Some(items) = group.take() {
+        blocks.push(LogBlock::CommandGroup { items });
+    }
+    if !thinking.is_empty() {
+        let title = thinking.lines().find(|l| !l.trim().is_empty()).unwrap_or("Thinking").to_string();
+        blocks.push(LogBlock::Thinking { title, body: std::mem::take(thinking) });
+    }
+}
+
+fn banner(state: &SharedAgentState) -> LogBlock {
+    LogBlock::Banner {
+        model: state.cfg.model.clone(),
+        effort: state.cfg.reasoning_effort.clone(),
+        provider: providers::format_name(&state.cfg.provider).to_string(),
+        cwd: state.cwd.to_string_lossy().into_owned(),
+        session_id: state.session_id.clone(),
+    }
 }
 
 #[derive(Clone)]
@@ -458,8 +647,10 @@ enum ModalKind {
     LoginService { onboarding: bool },
     LogoutService,
     Rewind,
+    ConfirmUndo { force: bool },
     ConflictUndo,
     ConflictRewind { turn_index: usize },
+    ConfirmTrash { id: String, show_all: bool },
 }
 
 type OAuthDone = (bool, Result<(Value, bool), freehand_core::auth::AuthError>);
@@ -511,6 +702,8 @@ struct Composer {
     vim_normal: bool,
     history_idx: Option<usize>,
     draft_saved: String,
+    /// The text Esc closed the completion menu at: it stays closed until the text changes.
+    menu_closed_at: Option<String>,
 }
 
 impl Composer {
@@ -526,6 +719,28 @@ impl Composer {
             vim_normal: false,
             history_idx: None,
             draft_saved: String::new(),
+            menu_closed_at: None,
+        }
+    }
+
+    fn set_text(&mut self, text: String) {
+        self.text = text;
+        self.cursor = self.text.len();
+    }
+
+    fn clear(&mut self) {
+        self.set_text(String::new());
+        self.pastes.clear();
+        self.images.clear();
+        self.history_idx = None;
+    }
+
+    /// Puts a message that was not sent back, before whatever is being written.
+    fn put_back(&mut self, text: &str, images: Images) {
+        let parts: Vec<&str> = [text, &self.text].into_iter().filter(|t| !t.trim().is_empty()).collect();
+        self.set_text(parts.join("\n\n"));
+        for (name, data) in images {
+            self.attach_image(name, data);
         }
     }
 
@@ -561,26 +776,29 @@ impl Composer {
             return;
         }
         let before = &self.text[..self.cursor];
-        for (tok, _) in &self.pastes {
-            if before.ends_with(tok) {
-                let start = self.cursor - tok.len();
-                self.text.replace_range(start..self.cursor, "");
-                self.cursor = start;
-                return;
-            }
-        }
-        for (tok, _, _) in &self.images {
-            if before.ends_with(tok) {
-                let start = self.cursor - tok.len();
-                self.text.replace_range(start..self.cursor, "");
-                self.cursor = start;
-                return;
-            }
+        let token = self.tokens().find(|t| before.ends_with(*t)).map(str::len);
+        if let Some(len) = token {
+            let start = self.cursor - len;
+            self.text.replace_range(start..self.cursor, "");
+            self.cursor = start;
+            return;
         }
         if let Some((idx, _)) = before.char_indices().next_back() {
             self.text.replace_range(idx..self.cursor, "");
             self.cursor = idx;
         }
+    }
+
+    fn tokens(&self) -> impl Iterator<Item = &str> {
+        self.pastes.iter().map(|(t, _)| t.as_str()).chain(self.images.iter().map(|(t, _, _)| t.as_str()))
+    }
+
+    /// Deletes what follows the cursor: a character, or a whole token.
+    fn delete_forward(&mut self) {
+        let after = &self.text[self.cursor..];
+        let token = self.tokens().find(|t| after.starts_with(*t)).map(str::len);
+        let len = token.or_else(|| after.chars().next().map(char::len_utf8)).unwrap_or(0);
+        self.text.replace_range(self.cursor..self.cursor + len, "");
     }
 
     fn move_left(&mut self) {
@@ -704,26 +922,14 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
         .unwrap_or("block")
         .to_string();
 
-    let mut ag = Agent::open(&session_dir).map_err(io::Error::other)?;
-    hooks::attach(&mut ag, &settings, &cwd);
+    let ag = Agent::open(&session_dir).map_err(io::Error::other)?;
+    let mut cwd = session_cwd(&ag, &cwd);
+    let mut state = *snap_state(&ag, &cwd);
+    let wiring = Wiring::default();
+    let cancel = wiring.cancel.clone();
+    let (cmd_tx, mut ev_rx) = spawn_agent_worker(ag, cwd.clone(), wiring.clone());
 
-    let initial_state = snap_state(&ag, &cwd);
-    let cancel = Arc::new(AtomicBool::new(false));
-    let inbox = Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let steer_tx = Arc::new(Mutex::new(Vec::new()));
-    let (cmd_tx, mut ev_rx) =
-        spawn_agent_worker(ag, cwd.clone(), cancel.clone(), inbox.clone(), steer_tx.clone());
-
-    let mut state = initial_state;
-    let mut blocks: Vec<LogBlock> = Vec::new();
-
-    blocks.push(LogBlock::Banner {
-        model: state.cfg.model.clone(),
-        effort: state.cfg.reasoning_effort.clone(),
-        provider: providers::format_name(&state.cfg.provider).to_string(),
-        cwd: cwd.to_string_lossy().into_owned(),
-        session_id: state.session_id.clone(),
-    });
+    let mut blocks: Vec<LogBlock> = vec![banner(&state)];
     // Replay previous turns if resuming an existing session
     let past_timeline = export::timeline(&state.dir);
     if !past_timeline.is_empty() {
@@ -744,7 +950,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     let mut busy = false;
     let mut busy_since = Instant::now();
     let mut activity_label = String::new();
-    let mut queued_preview: Vec<String> = Vec::new();
+    let mut queued: Vec<Queued> = Vec::new();
     let mut streaming_text = String::new();
     let mut streaming_thinking = String::new();
     let mut active_group: Option<Vec<CommandEntry>> = None;
@@ -752,8 +958,10 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     let mut last_esc: Option<Instant> = None;
     let mut slam = SlamStage::default();
     let mut status_flash: Option<(String, Instant)> = None;
-    let mut shell_rx: Option<mpsc::UnboundedReceiver<String>> = None;
-    let mut shell_exit_rx: Option<tokio::sync::oneshot::Receiver<(String, bool, i32)>> = None;
+    let mut last_ctrl_c: Option<Instant> = None;
+    let mut last_ctrl_d: Option<Instant> = None;
+    let mut shell: Option<ShellJob> = None;
+    let mut shell_seq = 0u64;
     let mut oauth_rx: Option<OAuthRx> = None;
     let mut oauth_task: Option<tokio::task::JoinHandle<()>> = None;
 
@@ -772,21 +980,8 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     // Active onboarding modal chain: Install -> Trust -> Login -> Model
     let mut modal: Option<ActiveModal> = build_initial_onboarding_modal(&cwd, &state.cfg);
 
-    if let Some(first_prompt) = first {
-        let p = first_prompt.trim().to_string();
-        if !p.is_empty() {
-            history.append(&p);
-            blocks.push(LogBlock::User { text: p.clone(), images: 0 });
-            busy = true;
-            busy_since = Instant::now();
-            activity_label = "Thinking".into();
-            let _ = cmd_tx.send(WorkerCmd::RunTurn {
-                text: p,
-                images: Vec::new(),
-                pre_turn_context: true,
-            });
-        }
-    }
+    // Sent once the first-run questions are answered: the folder's trust decides what goes with it.
+    let mut first = first.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
 
     let mut tick_phase: f64 = 0.0;
     let mut last_anim_draw = Instant::now();
@@ -794,14 +989,25 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     let mut log_dirty = true;
     let mut force_clear = true;
     let mut prev_frame: Vec<String> = Vec::new();
-    let mut cached_layout_key: (usize, bool, String, bool) = (0, false, String::new(), false);
-    let mut cached_blocks_len: usize = 0;
-    let mut cached_static_lines: Vec<String> = Vec::new();
-    let mut cached_static_snippets: Vec<String> = Vec::new();
+    let mut log = LogCache::default();
     let mut rendered_lines_cache: Vec<String> = Vec::new();
     let mut code_snippets_cache: Vec<String> = Vec::new();
 
     'main: loop {
+        if modal.is_none() {
+            if let Some(text) = first.take() {
+                if session::credentials_problem(&state.cfg).is_some() {
+                    composer.put_back(&text, Vec::new());
+                } else {
+                    history.append(&text);
+                    submit_user_message(
+                        text.clone(), text, Vec::new(), &mut busy, &mut busy_since, &mut activity_label, &mut blocks,
+                        &wiring, &mut queued, &cmd_tx,
+                    );
+                }
+            }
+        }
+
         // 1) Drain async agent worker events cleanly in batch
         while let Ok(ev) = ev_rx.try_recv() {
             dirty = true;
@@ -813,20 +1019,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     }
                     AgentEvent::Stream(sig) => match sig {
                         StreamSignal::TextDelta(d) => {
-                            if let Some(items) = active_group.take() {
-                                blocks.push(LogBlock::CommandGroup { items });
-                            }
-                            if !streaming_thinking.is_empty() {
-                                let title = streaming_thinking
-                                    .lines()
-                                    .find(|l| !l.trim().is_empty())
-                                    .unwrap_or("Thinking")
-                                    .to_string();
-                                blocks.push(LogBlock::Thinking {
-                                    title,
-                                    body: std::mem::take(&mut streaming_thinking),
-                                });
-                            }
+                            settle_steps(&mut blocks, &mut active_group, &mut streaming_thinking);
                             streaming_text.push_str(&d);
                             activity_label = "Responding".into();
                         }
@@ -884,9 +1077,8 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                         active_group.get_or_insert_with(Vec::new).push(entry);
                     }
                     AgentEvent::ToolEnd { result, .. } => {
-                        let parsed: Value = serde_json::from_str(&result).unwrap_or(json!({}));
-                        let exit = parsed.get("exit_code").and_then(Value::as_i64).map(|c| c as i32);
-                        let out_txt = export::bash_output_text(&parsed, 8000);
+                        let (exit, output) = turns::tool_result(&result);
+                        let out_txt = win::truncate_middle(output, 8000, None);
                         if let Some(grp) = active_group.as_mut() {
                             if let Some(last) = grp.last_mut().filter(|e| !e.done) {
                                 last.exit_code = exit;
@@ -948,36 +1140,26 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                         });
                     }
                     AgentEvent::Delivered { text, steered } => {
-                        if let Some(pos) = queued_preview.iter().position(|q| q == &text) {
-                            queued_preview.remove(pos);
+                        let typed = match queued.iter().position(|q| q.sent == text) {
+                            Some(pos) => queued.remove(pos).typed,
+                            None => text,
+                        };
+                        settle_steps(&mut blocks, &mut active_group, &mut streaming_thinking);
+                        if !streaming_text.trim().is_empty() {
+                            blocks.push(LogBlock::Assistant { text: std::mem::take(&mut streaming_text) });
                         }
+                        blocks.push(LogBlock::User { text: typed, images: 0 });
                         if steered {
-                            blocks.push(LogBlock::Note {
-                                text: format!("Delivered mid-turn follow-up: {}", style::clip(&text, 60)),
-                                warn: false,
-                            });
+                            blocks.push(LogBlock::Note { text: "Read while the model was replying.".into(), warn: false });
                         }
                     }
                     _ => {}
                 },
                 WorkerEv::TurnDone { reply, state: st } => {
                     busy = false;
-                    queued_preview.clear();
-                    state = st;
-                    if let Some(items) = active_group.take() {
-                        blocks.push(LogBlock::CommandGroup { items });
-                    }
-                    if !streaming_thinking.is_empty() {
-                        let title = streaming_thinking
-                            .lines()
-                            .find(|l| !l.trim().is_empty())
-                            .unwrap_or("Thinking")
-                            .to_string();
-                        blocks.push(LogBlock::Thinking {
-                            title,
-                            body: std::mem::take(&mut streaming_thinking),
-                        });
-                    }
+                    state = *st;
+                    settle_steps(&mut blocks, &mut active_group, &mut streaming_thinking);
+                    let replied = reply.is_ok() && state.meta.status == "replied";
                     match reply {
                         Ok(rep) => {
                             let final_txt = if !streaming_text.trim().is_empty() {
@@ -999,18 +1181,89 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             blocks.push(LogBlock::Error { text: err });
                         }
                     }
+                    if state.meta.status == "idle" {
+                        blocks.push(LogBlock::Note { text: "Interrupted.".into(), warn: true });
+                    } else if state.meta.status.starts_with("stopped") {
+                        let why = state.meta.finish_summary.as_deref().unwrap_or(&state.meta.status);
+                        blocks.push(LogBlock::Note { text: format!("Stopped: {why}"), warn: true });
+                    }
+                    // What was queued too late for this turn is the next message. After a stop or an error it goes
+                    // back to the input instead, so nothing is sent unseen.
+                    let pending = take_inbox(&wiring);
+                    let waiting = std::mem::take(&mut queued);
+                    if !pending.is_empty() {
+                        let typed_of = |sent: &str| {
+                            waiting.iter().find(|q| q.sent == sent).map_or(sent, |q| q.typed.as_str()).to_string()
+                        };
+                        let typed = pending.iter().map(|(t, _)| typed_of(t)).collect::<Vec<_>>().join("\n\n");
+                        let sent = pending.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+                        let images: Images = pending.into_iter().flat_map(|(_, images)| images).collect();
+                        if replied {
+                            submit_user_message(
+                                sent, typed, images, &mut busy, &mut busy_since, &mut activity_label, &mut blocks,
+                                &wiring, &mut queued, &cmd_tx,
+                            );
+                        } else {
+                            blocks.push(LogBlock::Note {
+                                text: format!("Not sent: {} · back in the input", style::clip(&turns::label(&typed), 60)),
+                                warn: false,
+                            });
+                            composer.put_back(&typed, images);
+                        }
+                    }
                 }
                 WorkerEv::StateSync(st) => {
-                    state = st;
+                    state = *st;
                     if !trusted_loaded && state.cfg.project_instructions == Some(true) {
                         trusted_loaded = true;
                         user_cmds = usercommands::available(&cwd, true, &taken_cmds);
                     }
                 }
+                WorkerEv::UndoPlan { res, force } => match res {
+                    Ok(Some((label, files))) if files.is_empty() => blocks.push(LogBlock::Note {
+                        text: format!("No file changes since before “{label}”. /undo again to go further back."),
+                        warn: false,
+                    }),
+                    Ok(Some((label, files))) => {
+                        let mut text = format!("Restore the files to how they were before “{label}”:");
+                        for (status, path) in files.iter().take(30) {
+                            let what = match status.as_str() {
+                                "A" => "remove (added)",
+                                "D" => "restore (deleted)",
+                                _ => "restore",
+                            };
+                            text.push_str(&format!("\n  {what:<18} {path}"));
+                        }
+                        if files.len() > 30 {
+                            text.push_str(&format!("\n  … {} more", files.len() - 30));
+                        }
+                        blocks.push(LogBlock::Note { text, warn: false });
+                        follow_tail = true;
+                        // No first: Enter by habit must not put files back.
+                        modal = Some(ActiveModal::Select {
+                            title: "Undo these changes?".into(),
+                            subtitle: files_text(files.len()),
+                            options: vec![
+                                SelectOption { label: "No, keep them".into(), hint: "".into(), value: "no".into() },
+                                SelectOption { label: "Yes, restore these files".into(), hint: "".into(), value: "yes".into() },
+                            ],
+                            cursor: 0,
+                            kind: ModalKind::ConfirmUndo { force },
+                        });
+                    }
+                    Ok(None) => blocks.push(LogBlock::Note {
+                        text: "Nothing to undo in this session.".into(),
+                        warn: false,
+                    }),
+                    Err(e) => blocks.push(LogBlock::Error { text: format!("Undo failed: {e}") }),
+                },
                 WorkerEv::UndoResult { res } => match res {
-                    Ok(Some((label, changed))) => {
+                    Ok(Some((_, changed))) => {
                         blocks.push(LogBlock::Note {
-                            text: format!("Undid `{label}` ({} file(s) restored)", changed.len()),
+                            text: format!(
+                                "Undone: {} restored. The model will be told with your next message.",
+                                files_text(changed.len())
+                            ),
                             warn: false,
                         });
                     }
@@ -1037,27 +1290,20 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     }
                 },
                 WorkerEv::RewindResult { turn_index, res, state: st } => {
-                    state = st;
+                    state = *st;
                     match res {
-                        Ok((turn_idx, changed)) => {
-                            // Also trim displayed LogBlocks back to turn_index user message
-                            let mut seen_u = 0usize;
-                            let mut keep_n = blocks.len();
-                            for (bi, b) in blocks.iter().enumerate() {
-                                if matches!(b, LogBlock::User { .. }) {
-                                    if seen_u == turn_idx {
-                                        keep_n = bi;
-                                        break;
-                                    }
-                                    seen_u += 1;
-                                }
-                            }
-                            blocks.truncate(keep_n);
-                            cached_blocks_len = 0;
+                        Ok(done) => {
+                            blocks.truncate(screen_cut(&blocks, &done.removed));
+                            log.invalidate(blocks.len());
                             blocks.push(LogBlock::Note {
-                                text: format!("Rewound to before turn {} ({} file(s) restored).", turn_idx + 1, changed.len()),
+                                text: format!(
+                                    "Rewound to before “{}”: the conversation and {}.",
+                                    style::clip(&done.removed[0], 60),
+                                    files_text(done.files)
+                                ),
                                 warn: false,
                             });
+                            composer.put_back(&done.text, Vec::new());
                         }
                         Err(SnapshotError::Conflict(paths)) => {
                             modal = Some(ActiveModal::Select {
@@ -1076,15 +1322,26 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                         }
                     }
                 }
-                WorkerEv::Forked { res } => match res {
-                    Ok((nd, st)) => {
-                        state = st;
-                        cached_blocks_len = 0;
-                        let sid = nd.file_name().unwrap_or_default().to_string_lossy();
-                        blocks.push(LogBlock::Note {
-                            text: format!("Switched to session {sid}"),
-                            warn: false,
-                        });
+                WorkerEv::Opened { res, forked } => match res {
+                    Ok(st) => {
+                        state = *st;
+                        if !forked {
+                            blocks = vec![banner(&state)];
+                            blocks.extend(render::replay_blocks(&export::timeline(&state.dir), 40));
+                            log.invalidate(0);
+                            last_reply.clear();
+                        }
+                        let mut text = format!("Switched to session {}", state.session_id);
+                        if state.cwd != cwd {
+                            cwd = state.cwd.clone();
+                            file_index.set_cwd(cwd.clone());
+                            history = inputs::ProjectHistory::load(&cwd);
+                            text.push_str(&format!(". Commands and @ files are from {} now.", cwd.display()));
+                        }
+                        trusted_loaded = state.cfg.project_instructions == Some(true);
+                        user_cmds = usercommands::available(&cwd, trusted_loaded, &taken_cmds);
+                        follow_tail = true;
+                        blocks.push(LogBlock::Note { text, warn: false });
                     }
                     Err(e) => {
                         blocks.push(LogBlock::Error { text: format!("Session action failed: {e}") });
@@ -1116,6 +1373,8 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                 ),
                                 warn: false,
                             });
+                            let route = Route::chatgpt(&state.cfg);
+                            switch_to(route, true, &mut state, &cmd_tx, &mut blocks);
                             if onboarding {
                                 modal = Some(build_model_modal(&state, true));
                             }
@@ -1139,35 +1398,20 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
             }
         }
 
-        // Drain live `!` / `!!` shell lines if active
-        if let Some(rx) = shell_rx.as_mut() {
-            while let Ok(line) = rx.try_recv() {
-                let bcount = blocks.len();
-                if let Some(LogBlock::ShellRun { lines, .. }) = blocks.last_mut() {
-                    lines.push(line);
-                    cached_blocks_len = cached_blocks_len.min(bcount.saturating_sub(1));
-                    dirty = true;
-                    log_dirty = true;
-                }
-            }
-        }
-        if let Some(erx) = shell_exit_rx.as_mut() {
-            if let Ok((cmdline, share, code)) = erx.try_recv() {
-                shell_rx = None;
-                shell_exit_rx = None;
-                dirty = true;
+        if let Some(job) = shell.as_mut() {
+            let (exit, changed) = job.poll(&mut blocks);
+            if let Some(at) = changed {
+                log.invalidate(at);
                 log_dirty = true;
-                let bcount = blocks.len();
-                if let Some(LogBlock::ShellRun { lines, exit_code, .. }) = blocks.last_mut() {
-                    *exit_code = Some(code);
-                    cached_blocks_len = cached_blocks_len.min(bcount.saturating_sub(1));
-                    if share {
-                        let body = lines.join("\n");
-                        let clipped = win::truncate_middle(&body, 16_000, None);
-                        let note = format!("I ran this command in {}.\n$ {cmdline}\n{clipped}\n[exit {code}]", cwd.display());
-                        let _ = cmd_tx.send(WorkerCmd::ShareShellNote(note));
-                    }
+            }
+            if let Some(code) = exit {
+                if job.shared {
+                    let output = win::truncate_middle(&job.lines.join("\n"), 16_000, None);
+                    let note = turns::shell_note(&cwd, &job.command, &output, code);
+                    let _ = cmd_tx.send(WorkerCmd::ShareShellNote(note));
                 }
+                shell = None;
+                dirty = true;
             }
         }
 
@@ -1178,41 +1422,26 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
 
         let flash_active = status_flash
             .as_ref()
-            .is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(3));
+            .is_some_and(|(_, at)| at.elapsed() < FLASH);
         if status_flash.is_some() && !flash_active {
             status_flash = None;
             dirty = true;
         }
 
+        force_clear |= std::mem::take(&mut guard.repaint);
         let cur_key = (cols, expanded, thinking_mode.clone(), pal.is_dark);
-        if log_dirty || cur_key != cached_layout_key || blocks.len() != cached_blocks_len {
+        if log_dirty || cur_key != log.key || blocks.len() != log.starts.len() {
             log_dirty = false;
             dirty = true;
-            if cur_key != cached_layout_key || blocks.len() < cached_blocks_len {
-                if cur_key.0 != cached_layout_key.0 {
-                    force_clear = true;
-                }
-                cached_layout_key = cur_key;
-                cached_blocks_len = 0;
-                cached_static_lines.clear();
-                cached_static_snippets.clear();
+            if cur_key != log.key {
+                force_clear |= cur_key.0 != log.key.0;
+                log.invalidate(0);
+                log.key = cur_key;
             }
-            if blocks.len() > cached_blocks_len {
-                for blk in &blocks[cached_blocks_len..] {
-                    cached_static_lines.extend(render::render_block(
-                        blk,
-                        cols,
-                        expanded,
-                        &thinking_mode,
-                        &pal,
-                        &mut cached_static_snippets,
-                    ));
-                }
-                cached_blocks_len = blocks.len();
-            }
+            log.update(&blocks, &pal);
 
-            code_snippets_cache = cached_static_snippets.clone();
-            let mut all_lines = cached_static_lines.clone();
+            code_snippets_cache = log.snippets.clone();
+            let mut all_lines = log.lines.clone();
             if let Some(grp) = &active_group {
                 all_lines.extend(render::render_block(
                     &LogBlock::CommandGroup { items: grp.clone() },
@@ -1262,11 +1491,14 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                 hint_c = style::fg(pal.dim)
             ));
         }
-        for q in &queued_preview {
+        if shell.is_some() {
+            chrome.push(format!("  {}! command running  Esc stops it{}", style::fg(pal.warn), style::reset()));
+        }
+        for q in &queued {
             chrome.push(format!(
                 "  {}↳ queued: {}{}",
                 style::fg(pal.warn),
-                style::clip(q, cols.saturating_sub(14)),
+                style::clip(&q.typed.replace('\n', " "), cols.saturating_sub(14)),
                 style::reset()
             ));
         }
@@ -1322,17 +1554,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
 
         let mut search_status: Option<String> = None;
         if search_active {
-            let matches: Vec<usize> = all_lines
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| {
-                    !search_query.is_empty()
-                        && style::clean_text(l)
-                            .to_ascii_lowercase()
-                            .contains(&search_query.to_ascii_lowercase())
-                })
-                .map(|(i, _)| i)
-                .collect();
+            let matches = find_lines(all_lines, &search_query);
             let count_info = if matches.is_empty() {
                 if search_query.is_empty() {
                     "type to search".into()
@@ -1403,7 +1625,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
             if state.cfg.status_line {
                 let flash_msg = status_flash
                     .as_ref()
-                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
+                    .filter(|(_, at)| at.elapsed() < FLASH)
                     .map(|(m, _)| m.as_str());
                 let foot = format_footer(
                     cols,
@@ -1585,14 +1807,17 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                 },
                 Event::Key(ke) if ke.kind == KeyEventKind::Press || ke.kind == KeyEventKind::Repeat => {
                     dirty = true;
+                    let ctrl_c = ke.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(ke.code, KeyCode::Char('c') | KeyCode::Char('C'));
                     if let Some(m) = modal.take() {
+                        let ke = if ctrl_c { KeyEvent::from(KeyCode::Esc) } else { ke };
                         match handle_modal_key(
                             m,
                             ke,
                             &mut theme_mode,
                             &mut thinking_mode,
                             &mut pal,
-                            &state,
+                            &mut state,
                             &cwd,
                             &cmd_tx,
                             &mut blocks,
@@ -1612,49 +1837,67 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
 
                     if search_active {
                         match ke.code {
-                            KeyCode::Esc => search_active = false,
-                            KeyCode::Enter => {
-                                let matches: Vec<usize> = all_lines
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, l)| {
-                                        !search_query.is_empty()
-                                            && style::clean_text(l)
-                                                .to_ascii_lowercase()
-                                                .contains(&search_query.to_ascii_lowercase())
-                                    })
-                                    .map(|(i, _)| i)
-                                    .collect();
-                                if !matches.is_empty() {
-                                    search_match_idx = (search_match_idx + 1) % matches.len();
-                                    let target = matches[search_match_idx];
-                                    follow_tail = false;
-                                    scroll_from_bottom = all_lines.len().saturating_sub(target + log_height / 2).min(max_scroll);
-                                }
+                            _ if ctrl_c || ke.code == KeyCode::Esc => {
+                                search_active = false;
+                                continue;
                             }
+                            KeyCode::Enter | KeyCode::Up => search_match_idx += 1,
+                            KeyCode::Down => search_match_idx = search_match_idx.saturating_sub(1),
                             KeyCode::Backspace => {
                                 search_query.pop();
+                                search_match_idx = 0;
                             }
                             KeyCode::Char(c) if !ke.modifiers.contains(KeyModifiers::CONTROL) => {
                                 search_query.push(c);
+                                search_match_idx = 0;
                             }
-                            _ => {}
+                            _ => continue,
+                        }
+                        let matches = find_lines(all_lines, &search_query);
+                        if !matches.is_empty() {
+                            search_match_idx %= matches.len();
+                            let target = matches[search_match_idx];
+                            follow_tail = false;
+                            scroll_from_bottom = all_lines.len().saturating_sub(target + log_height / 2).min(max_scroll);
                         }
                         continue;
+                    }
+
+                    // Worked out again for each key: several may arrive in one frame.
+                    let completions = current_completions(&composer, &user_cmds, &mut file_index);
+                    if popup_cursor >= completions.len() {
+                        popup_cursor = 0;
                     }
 
                     // Global shortcuts
                     if ke.modifiers.contains(KeyModifiers::CONTROL) {
                         match ke.code {
-                            KeyCode::Char('d') | KeyCode::Char('D') if composer.text.is_empty() => break 'main,
+                            KeyCode::Char('d') | KeyCode::Char('D') => {
+                                if !composer.text.is_empty() {
+                                    composer.delete_forward();
+                                } else if busy && last_ctrl_d.is_none_or(|t| t.elapsed() > FLASH) {
+                                    last_ctrl_d = Some(Instant::now());
+                                    status_flash = Some((
+                                        "The model is working: Esc stops it · Ctrl+D again stops it and quits".into(),
+                                        Instant::now(),
+                                    ));
+                                } else {
+                                    break 'main;
+                                }
+                                continue;
+                            }
                             KeyCode::Char('c') | KeyCode::Char('C') => {
-                                if busy {
+                                if let Some(job) = &shell {
+                                    job.cancel.store(true, Ordering::SeqCst);
+                                } else if busy {
                                     cancel.store(true, Ordering::SeqCst);
-                                } else if composer.text.is_empty() {
+                                } else if !composer.text.is_empty() {
+                                    composer.clear();
+                                } else if last_ctrl_c.is_some_and(|t| t.elapsed() < FLASH) {
                                     break 'main;
                                 } else {
-                                    composer.text.clear();
-                                    composer.cursor = 0;
+                                    last_ctrl_c = Some(Instant::now());
+                                    status_flash = Some(("Press Ctrl+C again to quit".into(), Instant::now()));
                                 }
                                 continue;
                             }
@@ -1670,7 +1913,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             }
                             KeyCode::Char('l') | KeyCode::Char('L') => {
                                 force_clear = true;
-                                cached_blocks_len = 0;
+                                log.invalidate(0);
                                 log_dirty = true;
                                 continue;
                             }
@@ -1688,32 +1931,19 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                 let tmp = win::home_dir().join("scratch").join("draft.md");
                                 let _ = fs::create_dir_all(tmp.parent().unwrap());
                                 let _ = fs::write(&tmp, &composer.text);
-                                let _ = terminal::disable_raw_mode();
-                                let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
-                                open_in_editor(&tmp);
-                                let _ = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste);
-                                let _ = terminal::enable_raw_mode();
-                                win::set_conhost_quick_edit(!guard.mouse);
-                                if guard.mouse {
-                                    let _ = execute!(io::stdout(), EnableMouseCapture);
-                                }
-                                if let Ok(edited) = fs::read_to_string(&tmp) {
-                                    composer.text = edited.trim_end_matches('\n').to_string();
-                                    composer.cursor = composer.text.len();
+                                match guard.suspend(|| open_in_editor(&tmp)) {
+                                    Ok(()) => {
+                                        if let Ok(edited) = fs::read_to_string(&tmp) {
+                                            let edited = edited.replace("\r\n", "\n");
+                                            composer.set_text(edited.trim_end_matches('\n').to_string());
+                                        }
+                                    }
+                                    Err(e) => blocks.push(LogBlock::Error { text: e }),
                                 }
                                 continue;
                             }
                             KeyCode::Char('v') | KeyCode::Char('V') => {
-                                if let Some(png) = clipboard::read_image_png() {
-                                    match attachments::prepare(&png, state.cfg.image_max_bytes) {
-                                        Ok(prep) => {
-                                            composer.attach_image("clipboard.png".into(), prep);
-                                        }
-                                        Err(e) => blocks.push(LogBlock::Error { text: e }),
-                                    }
-                                } else if let Some(txt) = clipboard::read_text() {
-                                    composer.insert_paste(&txt);
-                                }
+                                paste_clipboard(&mut composer, state.cfg.image_max_bytes, &mut blocks);
                                 continue;
                             }
                             KeyCode::Char('w') | KeyCode::Char('W') => {
@@ -1729,7 +1959,11 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                     }
 
                     if ke.modifiers.contains(KeyModifiers::ALT) && matches!(ke.code, KeyCode::Char('p') | KeyCode::Char('P')) {
-                        modal = Some(build_model_modal(&state, false));
+                        if busy {
+                            status_flash = Some(("Alt+P works once the model is done (Esc stops it)".into(), Instant::now()));
+                        } else {
+                            modal = Some(build_model_modal(&state, false));
+                        }
                         continue;
                     }
 
@@ -1748,25 +1982,25 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             continue;
                         }
                         KeyCode::Esc => {
-                            if busy {
+                            if !completions.is_empty() {
+                                composer.menu_closed_at = Some(composer.text.clone());
+                            } else if let Some(job) = &shell {
+                                job.cancel.store(true, Ordering::SeqCst);
+                            } else if busy {
                                 cancel.store(true, Ordering::SeqCst);
                                 last_esc = None;
-                            } else if !completions.is_empty() {
-                                composer.text.clear();
-                                composer.cursor = 0;
                             } else if composer.vim_enabled && !composer.vim_normal {
                                 composer.vim_normal = true;
-                            } else {
-                                let now = Instant::now();
-                                if let Some(prev) = last_esc {
-                                    if now.duration_since(prev) < Duration::from_millis(650) {
-                                        last_esc = None;
-                                        modal = Some(build_rewind_modal(&state.dir, &cwd));
-                                        continue;
-                                    }
+                            } else if last_esc.take().is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                                if composer.text.is_empty() {
+                                    modal = Some(build_rewind_modal(&state.dir, &cwd));
+                                } else {
+                                    composer.clear();
                                 }
-                                last_esc = Some(now);
-                                status_flash = Some(("Press Esc again to rewind turn".into(), Instant::now()));
+                            } else {
+                                last_esc = Some(Instant::now());
+                                let what = if composer.text.is_empty() { "to rewind" } else { "to clear the input" };
+                                status_flash = Some((format!("Esc again {what}"), Instant::now()));
                             }
                             continue;
                         }
@@ -1789,7 +2023,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                 popup_cursor = 0;
                                 continue;
                             }
-                            KeyCode::Enter if !ke.modifiers.contains(KeyModifiers::SHIFT) => {
+                            KeyCode::Enter if !ke.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                                 let picked = completions[popup_cursor].0.clone();
                                 if composer.text.starts_with('/') && composer.text.trim() != picked {
                                     apply_completion(&mut composer, &picked);
@@ -1829,7 +2063,11 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
 
                     // Standard composer editing
                     match ke.code {
-                        KeyCode::Enter if ke.modifiers.contains(KeyModifiers::SHIFT) => {
+                        KeyCode::Enter if ke.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                            composer.insert_str("\n");
+                        }
+                        KeyCode::Enter if composer.text[..composer.cursor].ends_with('\\') => {
+                            composer.backspace();
                             composer.insert_str("\n");
                         }
                         KeyCode::Enter => {
@@ -1838,15 +2076,6 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             if trimmed.is_empty() && imgs.is_empty() {
                                 continue;
                             }
-                            if trimmed == "?" {
-                                blocks.push(LogBlock::Note {
-                                    text: render::shortcuts_card().into(),
-                                    warn: false,
-                                });
-                                follow_tail = true;
-                                continue;
-                            }
-
                             // Handle !cmd / !!cmd local shell commands cleanly
                             if let Some(rest) = trimmed.strip_prefix('!') {
                                 let (shared, cmd_line) = if let Some(c) = rest.strip_prefix('!') {
@@ -1854,24 +2083,20 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                 } else {
                                     (true, rest.trim())
                                 };
-                                if !cmd_line.is_empty() {
+                                if shell.is_some() {
+                                    composer.put_back(trimmed, imgs);
+                                    status_flash = Some(("A command is still running: Esc stops it".into(), Instant::now()));
+                                } else if !cmd_line.is_empty() {
+                                    shell_seq += 1;
                                     blocks.push(LogBlock::ShellRun {
+                                        id: shell_seq,
                                         command: cmd_line.to_string(),
                                         shared,
                                         lines: Vec::new(),
                                         exit_code: None,
                                     });
-                                    let (ltx, lrx) = mpsc::unbounded_channel();
-                                    let (etx, erx) = tokio::sync::oneshot::channel();
-                                    let cdir = cwd.clone();
-                                    let cmd_owned = cmd_line.to_string();
-                                    let can = Arc::new(AtomicBool::new(false));
-                                    tokio::task::spawn_blocking(move || {
-                                        let code = inputs::run_shell_streamed(&cmd_owned, &cdir, ltx, can);
-                                        let _ = etx.send((cmd_owned, shared, code));
-                                    });
-                                    shell_rx = Some(lrx);
-                                    shell_exit_rx = Some(erx);
+                                    shell = Some(ShellJob::start(shell_seq, cmd_line.to_string(), shared, &cwd));
+                                    history.append(trimmed);
                                     follow_tail = true;
                                 }
                                 continue;
@@ -1879,10 +2104,23 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
 
                             // Handle /slash commands and custom usercommands
                             if trimmed.starts_with('/') {
+                                let name = trimmed.split(' ').next().unwrap_or("").to_ascii_lowercase();
+                                if (busy || shell.is_some()) && WAITS_FOR_TURN.contains(&name.as_str()) {
+                                    let what = if busy { "the model" } else { "the command" };
+                                    blocks.push(LogBlock::Note {
+                                        text: format!(
+                                            "{name} runs once {what} is done; it is back in the input (Esc stops {what})."
+                                        ),
+                                        warn: false,
+                                    });
+                                    composer.put_back(trimmed, imgs);
+                                    composer.menu_closed_at = Some(composer.text.clone());
+                                    continue;
+                                }
                                 let action = handle_slash_command(
                                     trimmed,
                                     &user_cmds,
-                                    &state,
+                                    &mut state,
                                     &cwd,
                                     &last_reply,
                                     &code_snippets_cache,
@@ -1904,18 +2142,8 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                     SlashOutcome::PromptUserCmd(expanded_prompt) => {
                                         history.append(trimmed);
                                         submit_user_message(
-                                            expanded_prompt,
-                                            Vec::new(),
-                                            busy,
-                                            &mut busy_since,
-                                            &mut activity_label,
-                                            &mut blocks,
-                                            &inbox,
-                                            &steer_tx,
-                                            &mut queued_preview,
-                                            &cmd_tx,
-                                            &mut busy,
-                                            state.fresh,
+                                            expanded_prompt, trimmed.to_string(), imgs, &mut busy, &mut busy_since,
+                                            &mut activity_label, &mut blocks, &wiring, &mut queued, &cmd_tx,
                                         );
                                         continue;
                                     }
@@ -1939,8 +2167,7 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
 
                             // Guard against unauthenticated sends before opening a network request
                             if !busy && session::credentials_problem(&state.cfg).is_some() {
-                                composer.text = raw_text;
-                                composer.cursor = composer.text.len();
+                                composer.put_back(&raw_text, imgs);
                                 blocks.push(LogBlock::Note {
                                     text: "No active login or API key configured yet — choose a provider below to continue."
                                         .into(),
@@ -1964,25 +2191,22 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                             history.append(&raw_text);
                             follow_tail = true;
                             submit_user_message(
-                                cleaned_txt,
-                                imgs,
-                                busy,
-                                &mut busy_since,
-                                &mut activity_label,
-                                &mut blocks,
-                                &inbox,
-                                &steer_tx,
-                                &mut queued_preview,
-                                &cmd_tx,
-                                &mut busy,
-                                state.fresh,
+                                cleaned_txt.clone(), cleaned_txt, imgs, &mut busy, &mut busy_since,
+                                &mut activity_label, &mut blocks, &wiring, &mut queued, &cmd_tx,
                             );
                         }
                         KeyCode::Backspace => composer.backspace(),
+                        KeyCode::Delete => composer.delete_forward(),
                         KeyCode::Left => composer.move_left(),
                         KeyCode::Right => composer.move_right(),
                         KeyCode::Home => composer.cursor = 0,
                         KeyCode::End => composer.cursor = composer.text.len(),
+                        KeyCode::Up if composer.text.is_empty() && !queued.is_empty() => {
+                            match take_back(&wiring, &mut queued) {
+                                Some((text, images)) => composer.put_back(&text, images),
+                                None => status_flash = Some(("The model has read it already".into(), Instant::now())),
+                            }
+                        }
                         KeyCode::Up => {
                             if !composer.move_line_up() {
                                 let entries = history.ordered();
@@ -2016,6 +2240,16 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
                                 }
                             }
                         }
+                        KeyCode::Char('?') if composer.text.is_empty() => {
+                            let card = render::shortcuts_card();
+                            if matches!(blocks.last(), Some(LogBlock::Note { text, .. }) if text == card) {
+                                blocks.pop();
+                                log.invalidate(blocks.len());
+                            } else {
+                                blocks.push(LogBlock::Note { text: card.into(), warn: false });
+                            }
+                            follow_tail = true;
+                        }
                         KeyCode::Char(c) if !ke.modifiers.contains(KeyModifiers::CONTROL) => {
                             let mut buf = [0u8; 4];
                             composer.insert_str(c.encode_utf8(&mut buf));
@@ -2033,6 +2267,16 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     if let Some(h) = oauth_task.take() {
         h.abort();
     }
+    // The process ends right after this, so what is still running is stopped, and the turn saved, first.
+    if let Some(job) = shell.take() {
+        job.cancel.store(true, Ordering::SeqCst);
+        let _ = tokio::time::timeout(Duration::from_secs(3), job.exit_rx).await;
+    }
+    if busy {
+        cancel.store(true, Ordering::SeqCst);
+        let ended = async { while !matches!(ev_rx.recv().await, Some(WorkerEv::TurnDone { .. }) | None) {} };
+        let _ = tokio::time::timeout(Duration::from_secs(10), ended).await;
+    }
     guard.final_scrollback = rendered_lines_cache;
     drop(guard);
     println!(
@@ -2042,41 +2286,132 @@ pub async fn run_interactive(session_dir: PathBuf, cwd: PathBuf, first: Option<S
     Ok(0)
 }
 
+/// Starts a turn, or queues the message when one is running. `typed` is what the person wrote, `text` what the model
+/// gets.
 #[allow(clippy::too_many_arguments)]
 fn submit_user_message(
     text: String,
-    images: Vec<(String, Vec<u8>)>,
-    was_busy: bool,
+    typed: String,
+    images: Images,
+    busy: &mut bool,
     busy_since: &mut Instant,
     activity_label: &mut String,
     blocks: &mut Vec<LogBlock>,
-    inbox: &QueuedInbox,
-    steer_tx: &Arc<Mutex<Vec<String>>>,
-    queued_preview: &mut Vec<String>,
+    wiring: &Wiring,
+    queued: &mut Vec<Queued>,
     cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
-    busy: &mut bool,
-    fresh: bool,
 ) {
-    if was_busy {
-        queued_preview.push(text.clone());
+    if *busy {
         if images.is_empty() && !text.trim().is_empty() {
-            steer_tx.lock().unwrap().push(text.clone());
+            wiring.steer_tx.lock().unwrap().push(text.clone());
         }
-        inbox.lock().unwrap().push_back((text, images));
+        wiring.inbox.lock().unwrap().push_back((text.clone(), images));
+        queued.push(Queued { sent: text, typed });
         return;
     }
-    blocks.push(LogBlock::User {
-        text: text.clone(),
-        images: images.len(),
-    });
+    blocks.push(LogBlock::User { text: typed, images: images.len() });
     *busy = true;
     *busy_since = Instant::now();
     *activity_label = "Thinking".into();
-    let _ = cmd_tx.send(WorkerCmd::RunTurn {
-        text,
-        images,
-        pre_turn_context: fresh,
+    let _ = cmd_tx.send(WorkerCmd::RunTurn { text, images });
+}
+
+/// Ctrl+V: the image or image files on the clipboard, else its text.
+fn paste_clipboard(composer: &mut Composer, max_bytes: usize, blocks: &mut Vec<LogBlock>) {
+    let prepared: Vec<Result<inputs::NamedImage, String>> = match clipboard::read_image() {
+        Some(clipboard::ClipboardImage::Bitmap(png)) => {
+            vec![attachments::prepare(&png, max_bytes).map(|data| ("clipboard.png".to_string(), data))]
+        }
+        Some(clipboard::ClipboardImage::Files(files)) => {
+            let room = inputs::MAX_IMAGES_PER_MSG.saturating_sub(composer.images.len());
+            if files.len() > room {
+                blocks.push(LogBlock::Note {
+                    text: format!("A message takes {} images; the rest were left out.", inputs::MAX_IMAGES_PER_MSG),
+                    warn: true,
+                });
+            }
+            files.iter().take(room).map(|p| inputs::load_image(p, max_bytes)).collect()
+        }
+        None => {
+            if let Some(text) = clipboard::read_text() {
+                composer.insert_paste(&text);
+            }
+            return;
+        }
+    };
+    for image in prepared {
+        match image {
+            Ok((name, data)) => {
+                composer.attach_image(name, data);
+            }
+            Err(e) => blocks.push(LogBlock::Error { text: e }),
+        }
+    }
+}
+
+/// Switches the session to `route` and, if it can be used, saves it as the default. `new_service`: a service was
+/// chosen, not only a model.
+fn switch_to(
+    route: Route,
+    new_service: bool,
+    state: &mut SharedAgentState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    blocks: &mut Vec<LogBlock>,
+) {
+    let before = state.cfg.clone();
+    let fit = session::model_changes(&route.model, &route.api_base, &before.reasoning_effort);
+    route.apply(&mut state.cfg);
+    state.cfg.reasoning_effort = fit.fitted_effort.clone();
+    state.cfg.context_window = fit.context_window;
+    let warning = match session::credentials_problem(&state.cfg) {
+        Some(problem) => Some(format!("{problem}. This choice is not saved as the default.")),
+        None => routes::save_default(&before, &route, new_service)
+            .unwrap_or_else(|e| Some(format!("Not saved as the default: {e}"))),
+    };
+    if let Some(text) = warning {
+        blocks.push(LogBlock::Note { text, warn: true });
+    }
+    let _ = cmd_tx.send(WorkerCmd::SwitchModel { route, effort: fit.fitted_effort, context_window: fit.context_window });
+}
+
+/// Carries out a choice of model. Returns the question to ask when the service's address is not complete.
+fn choose_model(
+    choice: Choice,
+    onboarding: bool,
+    state: &mut SharedAgentState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    blocks: &mut Vec<LogBlock>,
+) -> Option<ActiveModal> {
+    let route = match choice {
+        Choice::Go(route) => route,
+        Choice::NeedsPlace(preset) => return place_modal(preset, onboarding),
+    };
+    let model = route.model.clone();
+    let new_service = routes::changes_service(&state.cfg, &route);
+    switch_to(route, new_service, state, cmd_tx, blocks);
+    let effort = &state.cfg.reasoning_effort;
+    blocks.push(LogBlock::Note {
+        text: if onboarding {
+            format!("Ready! Using {model} (effort: {effort}). Type a message or /help to start.")
+        } else {
+            format!("Switched to {model} (effort: {effort}).")
+        },
+        warn: false,
     });
+    None
+}
+
+fn set_effort(
+    effort: &str,
+    state: &SharedAgentState,
+    cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
+    blocks: &mut Vec<LogBlock>,
+) {
+    let _ = cmd_tx.send(WorkerCmd::SetEffort(effort.to_string()));
+    blocks.push(LogBlock::Note { text: format!("Reasoning effort: {effort}"), warn: false });
+    if let Err(e) = routes::save_effort(&state.cfg, effort) {
+        blocks.push(LogBlock::Note { text: format!("Not saved as the default: {e}"), warn: true });
+    }
 }
 
 fn current_completions(
@@ -2084,6 +2419,9 @@ fn current_completions(
     user_cmds: &[usercommands::UserCommand],
     file_index: &mut inputs::FileIndex,
 ) -> Vec<(String, String)> {
+    if comp.menu_closed_at.as_ref() == Some(&comp.text) {
+        return Vec::new();
+    }
     if comp.text.starts_with('/') && !comp.text.contains('\n') && !comp.text.contains(' ') {
         let q = comp.text.to_ascii_lowercase();
         let mut out: Vec<(String, String)> = BUILTIN_COMMANDS
@@ -2131,7 +2469,7 @@ enum SlashOutcome {
 async fn handle_slash_command(
     input: &str,
     user_cmds: &[usercommands::UserCommand],
-    state: &SharedAgentState,
+    state: &mut SharedAgentState,
     cwd: &Path,
     last_reply: &str,
     code_snippets: &[String],
@@ -2195,13 +2533,15 @@ async fn handle_slash_command(
                     title: "Choose color theme".into(),
                     subtitle: format!("Current: {theme_mode}"),
                     options: vec![
-                        SelectOption { label: "auto".into(), hint: "match terminal background (OSC 11 / COLORFGBG)".into(), value: "auto".into() },
+                        SelectOption { label: "auto".into(), hint: "light if COLORFGBG says so, otherwise dark".into(), value: "auto".into() },
                         SelectOption { label: "dark".into(), hint: "dark palette".into(), value: "dark".into() },
                         SelectOption { label: "light".into(), hint: "light palette".into(), value: "light".into() },
                     ],
                     cursor: match theme_mode.as_str() { "dark" => 1, "light" => 2, _ => 0 },
                     kind: ModalKind::Theme,
                 });
+            } else if !["auto", "dark", "light"].contains(&arg.to_ascii_lowercase().as_str()) {
+                blocks.push(LogBlock::Error { text: "/theme takes one of: auto, dark, light".into() });
             } else {
                 *theme_mode = arg.to_ascii_lowercase();
                 *pal = style::palette_for(theme_mode);
@@ -2222,6 +2562,8 @@ async fn handle_slash_command(
                     cursor: match thinking_mode.as_str() { "full" => 1, "off" => 2, _ => 0 },
                     kind: ModalKind::Thinking,
                 });
+            } else if !["titles", "full", "off"].contains(&arg.to_ascii_lowercase().as_str()) {
+                blocks.push(LogBlock::Error { text: "/thinking takes one of: titles, full, off".into() });
             } else {
                 *thinking_mode = arg.to_ascii_lowercase();
                 let _ = session::save_setting("thinking_display", json!(thinking_mode));
@@ -2232,45 +2574,13 @@ async fn handle_slash_command(
             if arg.is_empty() {
                 *modal = Some(build_model_modal(state, false));
             } else {
-                let mut target_model = arg.to_string();
-                let mut target_prov = state.cfg.provider.clone();
-                let mut target_base = state.cfg.api_base.clone();
-                let mut target_key_env = state.cfg.api_key_env.clone();
-                let mut target_auth = state.cfg.auth.clone();
-                if let Some(p) = session::find_service(arg) {
-                    target_model = p.default_model.to_string();
-                    target_prov = p.provider.to_string();
-                    target_base = p.api_base.to_string();
-                    target_key_env = (!p.api_key_env.is_empty()).then(|| p.api_key_env.to_string());
-                    target_auth = p.auth_mode.to_string();
-                } else if let Some(gw) = &state.cfg.gateway {
-                    if let Some((gp, gb, gkey)) = session::gateway_route(&target_model, gw) {
-                        target_prov = gp;
-                        target_base = gb;
-                        if gkey.is_some() {
-                            target_key_env = gkey;
-                        }
-                    }
-                }
-                let chg = session::model_changes(&target_model, &target_base, &state.cfg.reasoning_effort);
-                let _ = cmd_tx.send(WorkerCmd::SwitchModel {
-                    model: target_model.clone(),
-                    api_base: target_base,
-                    provider: target_prov,
-                    api_key_env: target_key_env,
-                    auth: target_auth,
-                    effort: chg.fitted_effort.clone(),
-                    context_window: chg.context_window,
-                });
-                blocks.push(LogBlock::Note {
-                    text: format!("Model switched to {target_model} (effort: {}).", chg.fitted_effort),
-                    warn: false,
-                });
+                *modal = choose_model(routes::typed(arg, &state.cfg), false, state, cmd_tx, blocks);
             }
         }
         "/effort" => {
+            let effs = catalog::efforts_for(&state.cfg.api_base, &state.cfg.model);
+            let arg = arg.to_ascii_lowercase();
             if arg.is_empty() {
-                let effs = catalog::efforts_for(&state.cfg.api_base, &state.cfg.model);
                 if effs.is_empty() {
                     blocks.push(LogBlock::Note {
                         text: format!("Model {} does not expose configurable effort tiers.", state.cfg.model),
@@ -2289,9 +2599,11 @@ async fn handle_slash_command(
                         kind: ModalKind::Effort,
                     });
                 }
+            } else if !effs.is_empty() && !effs.contains(&arg) {
+                let text = format!("{} takes one of: {}", state.cfg.model, effs.join(", "));
+                blocks.push(LogBlock::Error { text });
             } else {
-                let _ = cmd_tx.send(WorkerCmd::SetEffort(arg.to_ascii_lowercase()));
-                blocks.push(LogBlock::Note { text: format!("Reasoning effort set to {arg}."), warn: false });
+                set_effort(&arg, state, cmd_tx, blocks);
             }
         }
         "/diff" => {
@@ -2300,18 +2612,28 @@ async fn handle_slash_command(
                 blocks.push(LogBlock::Note { text: msg, warn: true });
             } else {
                 let entries = snaps.entries();
-                let target = if arg == "all" {
+                let all = arg == "all" || arg.starts_with("all ");
+                let path = if all { arg[3..].trim() } else { arg };
+                let within = Path::new(path).strip_prefix(cwd).map(|p| p.to_string_lossy().into_owned());
+                let path = within.unwrap_or_else(|_| path.to_string());
+                let target = if all {
                     entries.first()
                 } else {
                     entries.last()
                 };
                 if let Some(e) = target {
-                    match snaps.diff(&e.commit, 100_000) {
+                    // Narrowed before it is shortened, or the file asked for could be in the part left out.
+                    let patch = snaps.diff(&e.commit, 10_000_000).map(|patch| {
+                        let patch = if path.is_empty() { patch } else { turns::patch_for(&patch, &path) };
+                        win::truncate_middle(&patch, 100_000, None)
+                    });
+                    match patch {
                         Ok(patch) if patch.trim().is_empty() => {
-                            blocks.push(LogBlock::Note { text: "No file changes detected.".into(), warn: false });
+                            let place = if path.is_empty() { String::new() } else { format!(" in {path}") };
+                            blocks.push(LogBlock::Note { text: format!("No file changes{place}."), warn: false });
                         }
                         Ok(patch) => blocks.push(LogBlock::Diff {
-                            title: if arg == "all" { "Session changes".into() } else { format!("Changes since `{}`", e.label) },
+                            title: if all { "Session changes".into() } else { format!("Changes since `{}`", e.label) },
                             patch,
                         }),
                         Err(e) => blocks.push(LogBlock::Error { text: e.to_string() }),
@@ -2322,7 +2644,7 @@ async fn handle_slash_command(
             }
         }
         "/undo" => {
-            let _ = cmd_tx.send(WorkerCmd::Undo { force: arg == "--force" || arg == "force" });
+            let _ = cmd_tx.send(WorkerCmd::PlanUndo { force: arg == "--force" || arg == "force" });
         }
         "/rewind" => {
             *modal = Some(build_rewind_modal(&state.dir, cwd));
@@ -2352,10 +2674,10 @@ async fn handle_slash_command(
                 None => blocks.push(LogBlock::Note { text: "Nothing to copy yet.".into(), warn: false }),
             }
         }
-        "/fork" => {
+        "/fork" | "/branch" => {
             let _ = cmd_tx.send(WorkerCmd::ForkSession);
         }
-        "/new" => {
+        "/new" | "/clear" => {
             let _ = cmd_tx.send(WorkerCmd::NewSession);
         }
         "/rename" => {
@@ -2367,20 +2689,16 @@ async fn handle_slash_command(
         }
         "/context" => {
             let tpath = state.dir.join("transcript.json");
-            let _ = terminal::disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, cursor::Show);
-            open_in_editor(&tpath);
-            let _ = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste);
-            let _ = terminal::enable_raw_mode();
-            win::set_conhost_quick_edit(!guard.mouse);
-            if guard.mouse {
-                let _ = execute!(io::stdout(), EnableMouseCapture);
-            }
-            let _ = cmd_tx.send(WorkerCmd::SyncEdits);
-            blocks.push(LogBlock::Note {
-                text: format!("Closed editor for {}. Syncing any edits…", tpath.display()),
-                warn: false,
-            });
+            let before = fs::read(&tpath).ok();
+            let (text, warn) = match guard.suspend(|| open_in_editor(&tpath)) {
+                Err(e) => (e, true),
+                Ok(()) if fs::read(&tpath).ok() == before => ("The context is unchanged.".to_string(), false),
+                Ok(()) => {
+                    let _ = cmd_tx.send(WorkerCmd::SyncEdits);
+                    ("Your edits are sent with the next message (an invalid edit is reported and ignored).".into(), false)
+                }
+            };
+            blocks.push(LogBlock::Note { text, warn });
         }
         "/export" => {
             let is_md = arg.eq_ignore_ascii_case("md") || arg.ends_with(".md");
@@ -2440,7 +2758,7 @@ async fn handle_slash_command(
             }
         }
         "/mcp" => {
-            let srvs = mcp::servers();
+            let srvs = mcp::servers(cwd);
             if srvs.is_empty() {
                 blocks.push(LogBlock::Note { text: "No MCP servers configured. Use `freehand mcp add ...`.".into(), warn: false });
             } else {
@@ -2452,7 +2770,7 @@ async fn handle_slash_command(
             }
         }
         "/resume" => {
-            *modal = Some(build_resume_modal(cwd, false));
+            *modal = Some(build_resume_modal(cwd, false, &state.session_id));
         }
         "/login" => {
             *modal = Some(build_login_modal(false, None));
@@ -2615,6 +2933,25 @@ fn build_login_modal(onboarding: bool, note: Option<&str>) -> ActiveModal {
     }
 }
 
+/// Asks for the part of a service's address that only the person knows.
+fn place_modal(preset: &session::ServicePreset, onboarding: bool) -> Option<ActiveModal> {
+    let (placeholder, hint, offered) = [
+        ("{region}", "AWS region", "us-east-1"),
+        ("{resource}", "Azure resource name", ""),
+        ("{project}", "Google Cloud project ID", ""),
+    ]
+    .into_iter()
+    .find(|(place, _, _)| preset.api_base.contains(place))?;
+    Some(ActiveModal::PlaceInput {
+        title: format!("Configure {}", preset.label),
+        hint: hint.into(),
+        preset_id: preset.id.to_string(),
+        placeholder: placeholder.into(),
+        buf: offered.into(),
+        onboarding,
+    })
+}
+
 fn build_initial_onboarding_modal(cwd: &Path, cfg: &AgentConfig) -> Option<ActiveModal> {
     if crate::running_from_downloads() && !crate::is_installed_on_system() {
         return Some(build_install_modal());
@@ -2632,31 +2969,15 @@ fn build_initial_onboarding_modal(cwd: &Path, cfg: &AgentConfig) -> Option<Activ
 }
 
 fn build_model_modal(state: &SharedAgentState, onboarding: bool) -> ActiveModal {
-    build_model_modal_named(&state.cfg.model, &state.cfg.reasoning_effort, onboarding)
-}
-
-fn build_model_modal_named(current_model: &str, current_effort: &str, onboarding: bool) -> ActiveModal {
+    let (model, effort) = (&state.cfg.model, &state.cfg.reasoning_effort);
     let mut opts = Vec::new();
     let mut seen = HashSet::new();
-    let base_models = [
-        ("gpt-6-astra", "OpenAI Responses · default flagship"),
-        ("gpt-6.1-sol", "OpenAI Responses · balanced 500k"),
-        ("claude-opus-5-5", "Anthropic Messages · 1M"),
-        ("claude-sonnet-5-5", "Anthropic Messages · fast 1M"),
-        ("gemini-4-neon", "Google Gemini · 1M"),
-        ("deepseek-v4-pro", "DeepSeek · reasoning 1M"),
-        ("grok-4.7", "xAI · 500k"),
-    ];
-    for (m, desc) in base_models {
-        seen.insert(m.to_string());
-        opts.push(SelectOption {
-            label: m.to_string(),
-            hint: desc.to_string(),
-            value: m.to_string(),
-        });
+    for (service, name, hint) in routes::BUILTIN_MODELS {
+        seen.insert(*name);
+        opts.push(SelectOption { label: (*name).into(), hint: (*hint).into(), value: format!("{service}|{name}") });
     }
     for svc in session::services() {
-        if seen.insert(svc.default_model.to_string()) {
+        if seen.insert(svc.default_model) {
             opts.push(SelectOption {
                 label: svc.default_model.to_string(),
                 hint: svc.label.to_string(),
@@ -2664,16 +2985,22 @@ fn build_model_modal_named(current_model: &str, current_effort: &str, onboarding
             });
         }
     }
-    let cur = opts.iter().position(|o| o.label == current_model).unwrap_or(0);
+    // The model in use keeps its service: another one may offer a model of the same name.
+    let current = SelectOption { label: model.clone(), hint: "in use".into(), value: format!("|{model}") };
+    let cur = opts.iter().position(|o| o.label == *model);
+    match cur {
+        Some(i) => opts[i] = current,
+        None => opts.insert(0, current),
+    }
     ActiveModal::Select {
         title: if onboarding {
             "Choose your default model".into()
         } else {
             "Select model".into()
         },
-        subtitle: format!("Current: {current_model} ({current_effort}) · change anytime with /model"),
+        subtitle: format!("Current: {model} ({effort}) · used for this session and new ones"),
         options: opts,
-        cursor: cur,
+        cursor: cur.unwrap_or(0),
         kind: ModalKind::Model { onboarding },
     }
 }
@@ -2707,7 +3034,7 @@ fn build_rewind_modal(session_dir: &Path, cwd: &Path) -> ActiveModal {
     }
 }
 
-fn build_resume_modal(cwd: &Path, show_all: bool) -> ActiveModal {
+fn build_resume_modal(cwd: &Path, show_all: bool, current: &str) -> ActiveModal {
     let list = if show_all {
         session::all_sessions()
     } else {
@@ -2715,6 +3042,7 @@ fn build_resume_modal(cwd: &Path, show_all: bool) -> ActiveModal {
     };
     let opts: Vec<SelectOption> = list
         .into_iter()
+        .filter(|s| s.id != current)
         .take(30)
         .map(|s| {
             let pin = if s.pinned { "★ " } else { "" };
@@ -2728,7 +3056,7 @@ fn build_resume_modal(cwd: &Path, show_all: bool) -> ActiveModal {
         .collect();
     ActiveModal::Select {
         title: if show_all { "Resume session (all projects)".into() } else { "Resume session (this folder)".into() },
-        subtitle: "Ctrl+A toggle all folders · Ctrl+D trash selected · Enter resume".into(),
+        subtitle: "Ctrl+A toggle all folders · Ctrl+D delete selected · Enter resume".into(),
         options: opts,
         cursor: 0,
         kind: ModalKind::Resume { show_all },
@@ -2838,7 +3166,7 @@ async fn handle_modal_key(
     theme_mode: &mut String,
     thinking_mode: &mut String,
     pal: &mut Palette,
-    state: &SharedAgentState,
+    state: &mut SharedAgentState,
     cwd: &Path,
     cmd_tx: &mpsc::UnboundedSender<WorkerCmd>,
     blocks: &mut Vec<LogBlock>,
@@ -2913,20 +3241,7 @@ async fn handle_modal_key(
                 if let Some(preset) = session::find_service(&preset_id) {
                     let resolved_base = preset.api_base.replace(&placeholder, &val);
                     if preset.auth_mode == "google" {
-                        let chg = session::model_changes(
-                            preset.default_model,
-                            &resolved_base,
-                            &state.cfg.reasoning_effort,
-                        );
-                        let _ = cmd_tx.send(WorkerCmd::SwitchModel {
-                            model: preset.default_model.to_string(),
-                            api_base: resolved_base,
-                            provider: preset.provider.to_string(),
-                            api_key_env: None,
-                            auth: "google".into(),
-                            effort: chg.fitted_effort.clone(),
-                            context_window: chg.context_window,
-                        });
+                        switch_to(Route::signed_in(preset, resolved_base), true, state, cmd_tx, blocks);
                         blocks.push(LogBlock::Note {
                             text: format!(
                                 "Configured {} using Google Cloud ADC (`gcloud auth application-default login`).",
@@ -2935,11 +3250,7 @@ async fn handle_modal_key(
                             warn: false,
                         });
                         if onboarding {
-                            return ModalAction::Keep(build_model_modal_named(
-                                preset.default_model,
-                                &chg.fitted_effort,
-                                true,
-                            ));
+                            return ModalAction::Keep(build_model_modal(state, true));
                         }
                         return ModalAction::Close;
                     }
@@ -3023,27 +3334,10 @@ async fn handle_modal_key(
                             warn: false,
                         });
                         if let Some(preset) = session::find_service(&preset_id) {
-                            let target_base = api_base_override.unwrap_or_else(|| preset.api_base.to_string());
-                            let chg = session::model_changes(
-                                preset.default_model,
-                                &target_base,
-                                &state.cfg.reasoning_effort,
-                            );
-                            let _ = cmd_tx.send(WorkerCmd::SwitchModel {
-                                model: preset.default_model.to_string(),
-                                api_base: target_base,
-                                provider: preset.provider.to_string(),
-                                api_key_env: Some(env_name),
-                                auth: preset.auth_mode.to_string(),
-                                effort: chg.fitted_effort.clone(),
-                                context_window: chg.context_window,
-                            });
+                            let base = api_base_override.unwrap_or_else(|| preset.api_base.to_string());
+                            switch_to(Route::signed_in(preset, base), true, state, cmd_tx, blocks);
                             if onboarding {
-                                return ModalAction::Keep(build_model_modal_named(
-                                    preset.default_model,
-                                    &chg.fitted_effort,
-                                    true,
-                                ));
+                                return ModalAction::Keep(build_model_modal(state, true));
                             }
                         } else if onboarding {
                             return ModalAction::Keep(build_model_modal(state, true));
@@ -3136,19 +3430,25 @@ async fn handle_modal_key(
             if ke.modifiers.contains(KeyModifiers::CONTROL) {
                 if let ModalKind::Resume { show_all } = kind {
                     if matches!(ke.code, KeyCode::Char('a') | KeyCode::Char('A')) {
-                        return ModalAction::Keep(build_resume_modal(cwd, !show_all));
+                        return ModalAction::Keep(build_resume_modal(cwd, !show_all, &state.session_id));
                     }
                     if matches!(ke.code, KeyCode::Char('d') | KeyCode::Char('D')) {
                         if let Some(opt) = options.get(cursor) {
-                            if let Some(sdir) = session::resolve_session(&opt.value) {
-                                let _ = session::trash(&sdir);
-                                blocks.push(LogBlock::Note {
-                                    text: format!("Moved session {} to trash.", opt.value),
-                                    warn: false,
-                                });
-                            }
+                            return ModalAction::Keep(ActiveModal::Select {
+                                title: format!("Delete “{}”?", opt.label.trim_end()),
+                                subtitle: opt.value.clone(),
+                                options: vec![
+                                    SelectOption { label: "No, keep it".into(), hint: "".into(), value: "no".into() },
+                                    SelectOption {
+                                        label: "Yes, delete it".into(),
+                                        hint: format!("moved to {}", win::home_dir().join("trash").display()),
+                                        value: "yes".into(),
+                                    },
+                                ],
+                                cursor: 0,
+                                kind: ModalKind::ConfirmTrash { id: opt.value.clone(), show_all },
+                            });
                         }
-                        return ModalAction::Keep(build_resume_modal(cwd, show_all));
                     }
                 }
             }
@@ -3164,12 +3464,21 @@ async fn handle_modal_key(
                         }
                     }
                     ModalKind::Trust => {
-                        let _ = cmd_tx.send(WorkerCmd::SetTrust(false));
+                        // Backing out is not an answer: nothing is saved, and the question comes back next time.
+                        blocks.push(LogBlock::Note {
+                            text: "Not trusted for now: this folder's instructions and skills are left out. \
+                                   You will be asked again next time."
+                                .into(),
+                            warn: true,
+                        });
                         if session::credentials_problem(&state.cfg).is_some() {
                             ModalAction::Keep(build_login_modal(true, None))
                         } else {
                             ModalAction::Close
                         }
+                    }
+                    ModalKind::ConfirmTrash { show_all, .. } => {
+                        ModalAction::Keep(build_resume_modal(cwd, show_all, &state.session_id))
                     }
                     _ => ModalAction::Close,
                 },
@@ -3234,47 +3543,13 @@ async fn handle_modal_key(
                             let _ = session::save_setting("thinking_display", json!(thinking_mode));
                         }
                         ModalKind::Effort => {
-                            let _ = cmd_tx.send(WorkerCmd::SetEffort(chosen.value.clone()));
-                            blocks.push(LogBlock::Note { text: format!("Reasoning effort: {}", chosen.value), warn: false });
+                            set_effort(&chosen.value, state, cmd_tx, blocks);
                         }
                         ModalKind::Model { onboarding } => {
-                            let (prov_id, model_id) = if let Some((p, m)) = chosen.value.split_once('|') {
-                                (Some(p), m.to_string())
-                            } else {
-                                (None, chosen.value)
-                            };
-                            let preset = prov_id.and_then(session::find_service);
-                            let target_base = preset.map(|p| p.api_base.to_string()).unwrap_or_else(|| state.cfg.api_base.clone());
-                            let target_prov = preset.map(|p| p.provider.to_string()).unwrap_or_else(|| {
-                                let low = model_id.to_ascii_lowercase();
-                                if low.contains("claude-") {
-                                    "anthropic".into()
-                                } else if low.contains("gpt-") {
-                                    "openai-responses".into()
-                                } else {
-                                    "openai-chat".into()
-                                }
-                            });
-                            let target_key = preset.and_then(|p| (!p.api_key_env.is_empty()).then(|| p.api_key_env.to_string())).or_else(|| state.cfg.api_key_env.clone());
-                            let target_auth = preset.map(|p| p.auth_mode.to_string()).unwrap_or_else(|| state.cfg.auth.clone());
-                            let chg = session::model_changes(&model_id, &target_base, &state.cfg.reasoning_effort);
-                            let _ = cmd_tx.send(WorkerCmd::SwitchModel {
-                                model: model_id.clone(),
-                                api_base: target_base,
-                                provider: target_prov,
-                                api_key_env: target_key,
-                                auth: target_auth,
-                                effort: chg.fitted_effort.clone(),
-                                context_window: chg.context_window,
-                            });
-                            blocks.push(LogBlock::Note {
-                                text: if onboarding {
-                                    format!("Ready! Using {model_id} (effort: {}). Type a message or /help to start.", chg.fitted_effort)
-                                } else {
-                                    format!("Switched to {model_id} (effort: {}).", chg.fitted_effort)
-                                },
-                                warn: false,
-                            });
+                            let choice = routes::picked(&chosen.value, &state.cfg);
+                            if let Some(question) = choose_model(choice, onboarding, state, cmd_tx, blocks) {
+                                return ModalAction::Keep(question);
+                            }
                         }
                         ModalKind::LoginService { onboarding } => {
                             if chosen.value == "chatgpt" {
@@ -3320,35 +3595,8 @@ async fn handle_modal_key(
                                     onboarding,
                                 });
                             } else if let Some(preset) = session::find_service(&chosen.value) {
-                                if preset.api_base.contains("{region}") {
-                                    return ModalAction::Keep(ActiveModal::PlaceInput {
-                                        title: format!("Configure {}", preset.label),
-                                        hint: "AWS region".into(),
-                                        preset_id: preset.id.to_string(),
-                                        placeholder: "{region}".into(),
-                                        buf: "us-east-1".into(),
-                                        onboarding,
-                                    });
-                                }
-                                if preset.api_base.contains("{resource}") {
-                                    return ModalAction::Keep(ActiveModal::PlaceInput {
-                                        title: format!("Configure {}", preset.label),
-                                        hint: "Azure resource name".into(),
-                                        preset_id: preset.id.to_string(),
-                                        placeholder: "{resource}".into(),
-                                        buf: String::new(),
-                                        onboarding,
-                                    });
-                                }
-                                if preset.api_base.contains("{project}") {
-                                    return ModalAction::Keep(ActiveModal::PlaceInput {
-                                        title: format!("Configure {}", preset.label),
-                                        hint: "Google Cloud project ID".into(),
-                                        preset_id: preset.id.to_string(),
-                                        placeholder: "{project}".into(),
-                                        buf: String::new(),
-                                        onboarding,
-                                    });
+                                if let Some(question) = place_modal(preset, onboarding) {
+                                    return ModalAction::Keep(question);
                                 }
                                 return ModalAction::Keep(ActiveModal::SecretInput {
                                     title: format!("Paste API key for {}", preset.label),
@@ -3375,6 +3623,23 @@ async fn handle_modal_key(
                                 let _ = cmd_tx.send(WorkerCmd::RewindTo { turn_index: idx, force: false });
                             }
                         }
+                        ModalKind::ConfirmUndo { force } => {
+                            if chosen.value == "yes" {
+                                let _ = cmd_tx.send(WorkerCmd::Undo { force });
+                            } else {
+                                blocks.push(LogBlock::Note { text: "Kept.".into(), warn: false });
+                            }
+                        }
+                        ModalKind::ConfirmTrash { id, show_all } => {
+                            if chosen.value == "yes" {
+                                let dir = session::resolve_session(&id).ok_or_else(|| "it is gone".to_string());
+                                blocks.push(match dir.and_then(|d| session::trash(&d).map_err(|e| e.to_string())) {
+                                    Ok(_) => LogBlock::Note { text: format!("Moved session {id} to trash."), warn: false },
+                                    Err(e) => LogBlock::Error { text: format!("Not deleted: {e}") },
+                                });
+                            }
+                            return ModalAction::Keep(build_resume_modal(cwd, show_all, &state.session_id));
+                        }
                         ModalKind::ConflictUndo => {
                             if chosen.value == "force" {
                                 let _ = cmd_tx.send(WorkerCmd::Undo { force: true });
@@ -3387,16 +3652,7 @@ async fn handle_modal_key(
                         }
                         ModalKind::Resume { .. } => {
                             if let Some(target_dir) = session::resolve_session(&chosen.value) {
-                                let _ = cmd_tx.send(WorkerCmd::OpenSession(target_dir.clone()));
-                                blocks.clear();
-                                blocks.push(LogBlock::Banner {
-                                    model: state.cfg.model.clone(),
-                                    effort: state.cfg.reasoning_effort.clone(),
-                                    provider: providers::format_name(&state.cfg.provider).to_string(),
-                                    cwd: cwd.to_string_lossy().into_owned(),
-                                    session_id: chosen.value.clone(),
-                                });
-                                blocks.extend(render::replay_blocks(&export::timeline(&target_dir), 40));
+                                let _ = cmd_tx.send(WorkerCmd::OpenSession(target_dir));
                             }
                         }
                     }
@@ -3488,7 +3744,7 @@ fn format_footer(
 ) -> String {
     let is_shell = composer.text.trim_start().starts_with('!');
     let (hint_text, hint_color) = if let Some(srch) = search_status {
-        (format!("{srch} · Enter/n older · Esc close"), pal.accent)
+        (format!("{srch} · Enter older · Down newer · Esc close"), pal.accent)
     } else if let Some(msg) = flash_msg {
         (msg.to_string(), pal.good)
     } else if composer.vim_enabled && composer.vim_normal {
@@ -3547,20 +3803,80 @@ fn format_footer(
     style::clip_ansi(&left_full, cols)
 }
 
-fn open_in_editor(path: &Path) {
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "notepad.exe".into());
-    let mut parts = editor.split_whitespace();
-    let Some(bin) = parts.next() else {
-        return;
-    };
-    let mut cmd = Command::new(bin);
-    for a in parts {
-        cmd.arg(a);
+/// Splits an editor setting into the program and its arguments. Quotes hold an argument together, and an unquoted
+/// path with spaces is taken whole when it names a file.
+fn editor_words(setting: &str, is_file: impl Fn(&str) -> bool) -> Vec<String> {
+    let setting = setting.trim();
+    let mut ends: Vec<usize> = setting.match_indices(' ').map(|(i, _)| i).collect();
+    ends.push(setting.len());
+    let program = ends.into_iter().rev().map(|end| &setting[..end]).find(|head| is_file(head)).unwrap_or("");
+    let mut words: Vec<String> = Vec::new();
+    if !program.is_empty() {
+        words.push(program.to_string());
     }
-    cmd.arg(path);
-    let _ = cmd.status();
+    let (mut quote, mut in_word) = (None, false);
+    for c in setting[program.len()..].chars() {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && c.is_whitespace() {
+            in_word = false;
+        } else {
+            if !in_word {
+                words.push(String::new());
+                in_word = true;
+            }
+            if quote.is_none() && (c == '"' || c == '\'') {
+                quote = Some(c);
+            } else if let Some(word) = words.last_mut() {
+                word.push(c);
+            }
+        }
+    }
+    words
+}
+
+/// The file behind a program name. Windows finds only `.exe` files by a bare name, and some editors, VS Code among
+/// them, put a `.cmd` on PATH.
+fn find_program(name: &str) -> PathBuf {
+    if Path::new(name).extension().is_some() {
+        return name.into();
+    }
+    let found = ["exe", "cmd", "bat", "com"].iter().find_map(|ext| {
+        let full = format!("{name}.{ext}");
+        if name.contains(['\\', '/']) {
+            Some(PathBuf::from(full)).filter(|p| p.is_file())
+        } else {
+            win::which_in_path(&full)
+        }
+    });
+    found.unwrap_or_else(|| name.into())
+}
+
+fn open_in_editor(path: &Path) -> Result<(), String> {
+    let set = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let setting = set("VISUAL").or_else(|| set("EDITOR")).unwrap_or_else(|| "notepad.exe".into());
+    let words = editor_words(&setting, |p| Path::new(p).is_file() || Path::new(&format!("{p}.exe")).is_file());
+    let Some((program, args)) = words.split_first() else {
+        return Err(format!("The editor setting {setting:?} names no program."));
+    };
+    Command::new(find_program(program))
+        .args(args)
+        .arg(path)
+        .status()
+        .map(drop)
+        .map_err(|e| format!("Could not start the editor {program}: {e}"))
+}
+
+/// Gives this process's tests a home folder of their own. Held while a test reads or writes settings.
+#[cfg(test)]
+pub(crate) fn test_home() -> std::sync::MutexGuard<'static, tempfile::TempDir> {
+    static HOME: std::sync::OnceLock<Mutex<tempfile::TempDir>> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", dir.path());
+        Mutex::new(dir)
+    });
+    home.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -3606,6 +3922,7 @@ mod tests {
 
     #[test]
     fn onboarding_prompts_login_when_trusted_without_credentials() {
+        let _home = test_home();
         let dir = tempfile::tempdir().unwrap();
         let cfg = AgentConfig {
             auth: "bearer".into(),
@@ -3631,6 +3948,128 @@ mod tests {
         assert_eq!(row, lines.len() - 1);
         assert!(col <= 12);
         assert!(lines.iter().all(|l| style::str_width(l) <= 12));
+    }
+
+    #[test]
+    fn editor_settings_with_spaces_and_arguments_are_split() {
+        let vscode = r"C:\Program Files\VS Code\bin\code.cmd";
+        let exists = |p: &str| p == vscode;
+        let words = |s: &str| editor_words(s, exists);
+        assert_eq!(words(vscode), [vscode]);
+        assert_eq!(words(&format!("{vscode} --wait -n")), [vscode, "--wait", "-n"]);
+        assert_eq!(words(&format!("\"{vscode}\" --wait")), [vscode, "--wait"]);
+        assert_eq!(words("code --wait"), ["code", "--wait"]);
+        assert_eq!(words(r#"vim -c "set tw=80" '' "#), ["vim", "-c", "set tw=80", ""]);
+        assert!(words("  ").is_empty());
+        assert!(find_program("cmd").ends_with("cmd.exe"));
+    }
+
+    #[test]
+    fn a_shell_block_that_changes_is_drawn_once_wherever_it_is() {
+        let run = |id, lines: &[&str]| LogBlock::ShellRun {
+            id,
+            command: "dir".into(),
+            shared: true,
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            exit_code: None,
+        };
+        let note = |t: &str| LogBlock::Note { text: t.into(), warn: false };
+        let (line_tx, line_rx) = mpsc::unbounded_channel();
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+        let mut job = ShellJob {
+            id: 7,
+            command: "dir".into(),
+            shared: true,
+            lines: Vec::new(),
+            line_rx,
+            exit_rx,
+            cancel: Arc::default(),
+        };
+        let mut blocks = vec![note("before"), run(7, &[]), note("after")];
+        let mut log = LogCache { key: (80, false, "titles".into(), true), ..Default::default() };
+        log.update(&blocks, &style::DARK);
+
+        line_tx.send("one".into()).unwrap();
+        assert_eq!(job.poll(&mut blocks), (None, Some(1)));
+        log.invalidate(1);
+        log.update(&blocks, &style::DARK);
+        line_tx.send("two".into()).unwrap();
+        exit_tx.send(0).unwrap();
+        assert_eq!(job.poll(&mut blocks), (Some(0), Some(1)));
+        log.invalidate(1);
+        log.update(&blocks, &style::DARK);
+
+        let mut whole = LogCache { key: log.key.clone(), ..Default::default() };
+        whole.update(&blocks, &style::DARK);
+        assert_eq!(log.lines, whole.lines);
+        for text in ["before", "one", "two", "after"] {
+            assert_eq!(log.lines.iter().filter(|l| l.contains(text)).count(), 1, "{text}");
+        }
+        assert_eq!((job.lines.join("\n").as_str(), job.shared), ("one\ntwo", true));
+    }
+
+    #[test]
+    fn queued_messages_can_be_taken_back_until_they_are_read() {
+        let wiring = Wiring::default();
+        let (mut busy, mut queued, mut blocks) = (true, Vec::new(), Vec::new());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let image = vec![("a.png".to_string(), vec![1])];
+        for (sent, typed, images) in [("one", "one", vec![]), ("long prompt", "/review", vec![]), ("", "", image)] {
+            submit_user_message(
+                sent.into(), typed.into(), images, &mut busy, &mut Instant::now(), &mut String::new(), &mut blocks,
+                &wiring, &mut queued, &tx,
+            );
+        }
+        assert!(blocks.is_empty());
+        assert_eq!(take_back(&wiring, &mut queued).unwrap().1.len(), 1);
+        assert_eq!(take_back(&wiring, &mut queued).unwrap().0, "/review");
+        wiring.steer_tx.lock().unwrap().clear(); // "one" is on the wire now
+        assert!(take_back(&wiring, &mut queued).is_none());
+        assert_eq!(take_inbox(&wiring).len(), 1);
+        assert!(take_inbox(&wiring).is_empty());
+    }
+
+    #[test]
+    fn a_rewind_cuts_the_screen_at_the_messages_it_removed() {
+        let user = |t: &str| LogBlock::User { text: t.into(), images: 0 };
+        let note = LogBlock::Note { text: "fix it".into(), warn: false };
+        let blocks = vec![user("fix it"), note.clone(), user("queued"), user("fix it\nplease"), note, user("last")];
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(screen_cut(&blocks, &names(&["last"])), 5);
+        assert_eq!(screen_cut(&blocks, &names(&["fix it", "last"])), 3);
+        assert_eq!(screen_cut(&blocks, &names(&["fix it", "fix it", "last"])), 0);
+        assert_eq!(screen_cut(&blocks, &names(&["not shown"])), 6);
+    }
+
+    #[test]
+    fn the_completion_menu_stays_closed_until_the_text_changes() {
+        let mut index = inputs::FileIndex::new(PathBuf::from("."));
+        let mut c = Composer::new();
+        c.insert_str("/mo");
+        assert!(!current_completions(&c, &[], &mut index).is_empty());
+        c.menu_closed_at = Some(c.text.clone());
+        assert!(current_completions(&c, &[], &mut index).is_empty());
+        c.insert_str("d");
+        assert_eq!(current_completions(&c, &[], &mut index)[0].0, "/model");
+    }
+
+    #[test]
+    fn delete_takes_a_character_or_a_whole_token() {
+        let mut c = Composer::new();
+        c.insert_str("é");
+        c.insert_paste("a\nb\nc\nd");
+        c.insert_str("z");
+        c.cursor = 0;
+        c.delete_forward();
+        assert!(c.text.starts_with("[Pasted text"));
+        c.delete_forward();
+        assert_eq!(c.text, "z");
+        c.delete_forward();
+        c.delete_forward();
+        assert_eq!(c.text, "");
+        c.insert_str("later");
+        c.put_back("sooner", vec![("a.png".into(), vec![1])]);
+        assert!(c.text.starts_with("sooner\n\nlater[Image #1]"));
     }
 
     #[test]

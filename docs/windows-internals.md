@@ -1,43 +1,76 @@
-# Windows Native Internals
+# Windows internals
 
-This document details how Unix/POSIX mechanisms from upstream Freehand are re-implemented natively on Win32 in Rust.
+How the port replaces the POSIX parts of upstream Freehand.
 
-## 1. Shell Resolution & Process-Tree Isolation (`freehand-core/src/win.rs`)
+## Shell selection (`freehand-core/src/win.rs`)
 
-- **Shell Discovery (`resolve_shell`):** Checks `FREEHAND_BASH`, then probes `C:\Program Files\Git\bin\bash.exe`, `C:\Program Files\Git\usr\bin\bash.exe`, `C:\Program Files (x86)\Git\bin\bash.exe`, `C:\msys64\usr\bin\bash.exe`, and `PATH` entries for non-WSL `bash.exe` (skipping `C:\Windows\System32\bash.exe`). Falls back cleanly to `pwsh.exe`, `powershell.exe`, or `cmd.exe` (wrapping multiline `cmd` scripts in temporary `.run.cmd` files).
-- **Win32 Job Objects (`JobGuard`):** Every `bash` invocation spawns with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` and is attached to an anonymous Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. When a timeout or `Esc` cancellation triggers, `TerminateJobObject` kills the entire child process tree—including background subshells or test runners—with zero orphaned processes.
+`resolve_shell` uses the first shell it finds:
 
-## 2. File Locking & NTFS Atomic Writes (`freehand-core/src/win.rs`)
+1. `FREEHAND_BASH`
+2. `C:\Program Files\Git\bin\bash.exe`, then `C:\Program Files\Git\usr\bin\bash.exe`
+3. `C:\Program Files (x86)\Git\bin\bash.exe`
+4. `C:\msys64\usr\bin\bash.exe`
+5. `bash.exe` on `PATH`, except `C:\Windows\System32\bash.exe`, which is the WSL launcher
+6. `pwsh.exe`, then `powershell.exe`, then `cmd.exe`
 
-- **`FileLock`:** Uses Win32 `LockFileEx` (`LOCKFILE_EXCLUSIVE_LOCK`, plus `LOCKFILE_FAIL_IMMEDIATELY` for non-blocking locks) and `UnlockFileEx` on Drop across `auth.json`, `config.json`, `session.lock`, and `snapshots/freehand.lock`.
-- **`atomic_write`:** Writes to `.filename.<pid>.<seq>.tmp`, flushes & `sync_all()`s to disk, and renames atomically with bounded backoff retries on transient NTFS `PermissionDenied` / `WouldBlock` errors (common when Windows Defender or Search Indexer inspects new files). Unlinks temporary files automatically on failure.
+Git installed elsewhere is found only if its `bash.exe` is on `PATH`.
 
-## 3. Native Win32 Clipboard & Image Preprocessing (`freehand-winpty`)
+## Process trees
 
-- **Text Copy/Paste (`clipboard.rs`):** Encodes/decodes UTF-16LE (`CF_UNICODETEXT`) via `OpenClipboard` / `GlobalAlloc(GMEM_MOVEABLE)` / `GlobalLock`.
-- **Image Paste (`read_image_png`):**
-  - Decodes `CF_DIB` (`24bpp` & `32bpp`), including `BI_BITFIELDS` (`biCompression == 3`) custom RGB masks produced by Windows Snipping Tool and browsers.
-  - Supports `CF_HDROP` (`DROPFILES` UTF-16/ANSI path parsing) when image files are copied directly from Windows Explorer.
-- **Resize & Orientation (`attachments.rs`):** Validates input up to 20 MB, applies EXIF TIFF orientation, downscales via Lanczos3 up to `2048px`, and compresses PNG/JPEG down to `image_max_bytes` (default `4 MB`).
+Each command starts with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` and is assigned to a Job Object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. A timeout or `Esc` terminates the job and everything in it.
 
-## 4. Native Win32 ConPTY (`freehand-winpty/src/conpty.rs`)
+- **Background jobs survive a normal exit.** When a command returns by itself, Freehand lifts the kill-on-close limit,
+  so `nohup CMD &` keeps running. A timeout or `Esc` still ends the whole job.
+- **Nothing starts outside the job.** The process starts suspended and resumes only after it has joined the job.
 
-Used by `freehand web` interactive terminal panels (`freehand-server`), `ConPtyTerminal::spawn` calls Windows 10/11 `CreatePseudoConsole` cleanly:
+## File locks and atomic writes
 
-- Allocates paired pipes for pseudoconsole input/output and binds `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE` via `InitializeProcThreadAttributeList` + `CreateProcessW(EXTENDED_STARTUPINFO_PRESENT)`.
-- Streams output continuously into a 1 MB UTF-8-boundary-safe ring buffer tracked by monotonically increasing byte cursors.
-- Supports live `ResizePseudoConsole` and safe handle cleanup (`ClosePseudoConsole` + `DeleteProcThreadAttributeList` + RAII `HandleGuard`).
+- `FileLock` wraps `LockFileEx` and releases the lock on drop. Locks are separate files, such as `auth.lock` for
+  `auth.json` and `config.lock` for `config.json`. They guard writes and token refreshes, not reads.
+- `atomic_write` writes a temporary file beside the target, calls `sync_all`, then renames it. It retries when Windows
+  briefly denies access, which is common while Defender or the indexer reads a new file.
 
-## 5. Loopback TCP+Token MCP Broker (`freehand-mcp/src/mcp.rs`)
+## Clipboard and images (`freehand-winpty`)
 
-Because `AF_UNIX` domain socket permissions and behavior differ across Windows builds, persistent MCP daemons (`freehand mcp daemon`) bind to `127.0.0.1:0`, write a random `auth_token` + `port` state file under `%FREEHAND_HOME%\mcp-daemons\<name>.json`, and authenticate requests with SHA256-safe constant-time comparison (`subtle::ConstantTimeEq`).
+| Format | Support |
+| :--- | :--- |
+| `CF_DIB` | 24 and 32 bits per pixel, including `BI_BITFIELDS` masks |
+| `CF_HDROP` | The first file only, if it is an image |
+| `CF_UNICODETEXT` | Text copy and paste |
 
-## 6. TLS & Corporate Proxies (`freehand-core/src/auth.rs`)
+Input images may be up to 20 MiB. They are scaled to at most 2048 pixels per side with Lanczos3 and compressed towards
+`image_max_bytes` (4,000,000 by default). The last fallback is a JPEG at quality 55, which can still exceed that limit.
+EXIF rotation is applied to JPEG files. It is lost for images copied from Explorer, which are converted to PNG first.
 
-`shared_http_client()` initializes a pooled `reqwest::Client` (reusing HTTP/2 connections and TLS session state across turns) and automatically loads custom PEM certificates from `SSL_CERT_FILE` when set.
+## ConPTY (`freehand-winpty/src/conpty.rs`)
 
-## 7. Direct Win32 Browser Dispatch, `conhost.exe` Selection & PATH Installer
+`ConPtyTerminal` creates a pseudoconsole with `CreatePseudoConsole` and keeps the last 1,000,000 bytes of output. The
+shell is `FREEHAND_PTY_SHELL` if set, then `pwsh`, `powershell` or `cmd`. It never picks Git Bash by itself. A character
+split across two reads can appear as `�`. This code is for web terminal panels, which do not work yet. See
+[Known problems](upstream-comparison.md#known-problems).
 
-- **Browser URL Launch (`win::open_url`):** Calls `ShellExecuteW(..., "open", url, ..., SW_SHOWNORMAL)` directly in-process via `shell32.dll` rather than `cmd.exe /C start`. Because `cmd.exe` splits unquoted `&` query strings (which previously truncated ChatGPT OAuth URLs at `?client_id=dynamic_agent_client` and leaked errors into raw mode), `ShellExecuteW` preserves full OAuth URLs cleanly with zero console leakage. `wait_for_callback` also uses a 3-second socket read timeout so Chrome/Edge preconnect sockets cannot block loopback sign-in.
-- **Console Host (`conhost.exe`) & Synchronized VT Painting (`win.rs`, `tui.rs`, `brand.rs`):** Enforces UTF-8 (`SetConsoleOutputCP(65001)` / `SetConsoleCP(65001)`) and `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on startup; disables mouse capture by default (`ENABLE_QUICK_EDIT_MODE` preserved in raw mode via `set_conhost_quick_edit`) so native text selection works in both Windows Terminal and `conhost.exe` (`/mouse` toggles optional in-app scroll/drag-copy); renders frames inside `\x1b[?2026h`..`l` synchronized updates with cursor hiding before `MoveTo(0, 0)`; and switches `brand.rs` to an aligned 9-column ASCII emblem when legacy `conhost.exe` is detected.
-- **Self-Contained Installer (`freehand install` / `freehand uninstall`):** Copies `freehand.exe` into `%LOCALAPPDATA%\Programs\Freehand\freehand.exe`, removes the NTFS `Zone.Identifier` ADS tag, and registers `%LOCALAPPDATA%\Programs\Freehand` in User `PATH`.
+## MCP broker (`freehand-mcp/src/mcp.rs`)
+
+`freehand mcp daemon NAME` keeps one stdio MCP server running, in place of upstream's Unix socket. It listens on a
+random `127.0.0.1` port and writes its address, token and process id to `%FREEHAND_HOME%\mcp\<hash>.json`. The token is
+192 bits and is compared in constant time. The broker exits after 300 idle seconds by default.
+
+## TLS and proxies (`freehand-core/src/auth.rs`)
+
+TLS uses `rustls` with the Mozilla root certificates built in. **The Windows certificate store is not used.** Set
+`SSL_CERT_FILE` to a PEM file to add a company root. A missing or invalid file is ignored without a message.
+
+## Console setup
+
+- The console is switched to UTF-8 and virtual terminal processing at startup.
+- Mouse capture is on by default, which turns QuickEdit off. `/mouse` switches it.
+- Frames are drawn inside synchronized updates (`\x1b[?2026h` to `l`), and only changed rows are written.
+- The Braille emblem appears if `WT_SESSION`, `TERM_PROGRAM`, `ConEmuPID` or `TERM` is set. Otherwise the ASCII emblem
+  is used. `FREEHAND_ASCII_BANNER=1` forces ASCII.
+
+## Browser and installer
+
+- Links open with `ShellExecuteW`, because `cmd /C start` breaks URLs that contain `&`.
+- `freehand install` copies the program to `%LOCALAPPDATA%\Programs\Freehand`, removes its `Zone.Identifier` stream and
+  adds the folder to your user `PATH`. `freehand uninstall` removes the program and the `PATH` entry.

@@ -192,6 +192,7 @@ impl ConPtyTerminal {
         thread::spawn(move || {
             let _keep_read = read_guard;
             let mut buf = [0u8; 16384];
+            let mut pending: Vec<u8> = Vec::new();
             loop {
                 let mut n: u32 = 0;
                 let ok = unsafe {
@@ -206,7 +207,8 @@ impl ConPtyTerminal {
                 if ok == 0 || n == 0 {
                     break;
                 }
-                let text = String::from_utf8_lossy(&buf[..n as usize]);
+                pending.extend_from_slice(&buf[..n as usize]);
+                let text = take_utf8(&mut pending);
                 let mut g = inner_rd.lock().unwrap();
                 g.output.push_str(&text);
                 if g.output.len() > 1_000_000 {
@@ -341,6 +343,23 @@ impl Drop for ConPtyTerminal {
     }
 }
 
+/// Takes the text out of `pending`, leaving the start of a character whose other bytes are still to come.
+fn take_utf8(pending: &mut Vec<u8>) -> String {
+    let mut out = String::with_capacity(pending.len());
+    let mut keep = 0;
+    for chunk in pending.utf8_chunks() {
+        out.push_str(chunk.valid());
+        let bad = chunk.invalid();
+        if std::str::from_utf8(bad).is_err_and(|e| e.error_len().is_none()) {
+            keep = bad.len();
+        } else if !bad.is_empty() {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    pending.drain(..pending.len() - keep);
+    out
+}
+
 fn default_interactive_shell() -> String {
     if let Ok(explicit) = std::env::var("FREEHAND_PTY_SHELL") {
         let t = explicit.trim();
@@ -361,6 +380,24 @@ fn default_interactive_shell() -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_character_split_between_reads_stays_whole() {
+        let text = "a é 漢 🦀 z";
+        for cut in 0..=text.len() {
+            let (a, b) = text.as_bytes().split_at(cut);
+            let mut pending = a.to_vec();
+            let mut got = take_utf8(&mut pending);
+            pending.extend_from_slice(b);
+            got.push_str(&take_utf8(&mut pending));
+            assert_eq!(got, text, "cut at {cut}");
+            assert!(pending.is_empty());
+        }
+        // Bytes that can never become a character are replaced, not held back.
+        let mut pending = b"x\xffy\xe6\xbc".to_vec();
+        assert_eq!(take_utf8(&mut pending), "x\u{fffd}y");
+        assert_eq!(pending, b"\xe6\xbc");
+    }
 
     #[test]
     fn conpty_spawns_runs_command_and_closes_cleanly() {

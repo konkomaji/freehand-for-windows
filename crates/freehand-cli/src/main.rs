@@ -3,8 +3,10 @@
 mod brand;
 mod meter;
 mod render;
+mod routes;
 mod style;
 mod tui;
+mod turns;
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,7 +23,7 @@ use freehand_core::providers::{ProviderKind, StreamSignal};
 use freehand_core::win;
 use freehand_mcp::{acp, mcp};
 use freehand_server::{daemon, server};
-use freehand_session::{export, session, stats};
+use freehand_session::{export, hooks, session, stats};
 
 #[derive(Parser)]
 #[command(name = "freehand", version = VERSION, about = "Freehand native Windows agent harness")]
@@ -150,7 +152,7 @@ enum Commands {
     },
     /// Verify native Windows shell, git, credentials, and environment health
     Doctor,
-    /// Remove expired trashed sessions and stale lock files
+    /// Remove sessions that have been in the trash for more than `--days` days
     Gc {
         #[arg(long, default_value_t = 30)]
         days: u64,
@@ -199,8 +201,11 @@ enum McpCmd {
         command: Vec<String>,
     },
     Remove { name: String },
+    /// List a server's tools, or show one tool with its input schema
     Tools {
         name: String,
+        tool: Option<String>,
+        /// Keep the server running in the background between calls
         #[arg(long)]
         persistent: bool,
     },
@@ -209,9 +214,11 @@ enum McpCmd {
         tool: String,
         #[arg(default_value = "{}")]
         args_json: String,
+        /// Keep the server running in the background between calls
         #[arg(long)]
         persistent: bool,
     },
+    /// Run a server's background process (`--persistent` starts it)
     Daemon {
         name: String,
         #[arg(long, default_value_t = mcp::IDLE_TIMEOUT_S)]
@@ -270,7 +277,7 @@ async fn run(cli: Cli, cwd: PathBuf) -> Result<i32, String> {
     }
 
     let session_dir = if let Some(id) = &cli.resume {
-        session::resolve_session(id).ok_or_else(|| format!("Session {id:?} not found"))?
+        session::find_session(id)?
     } else if cli.cont {
         session::for_cwd(&cwd)
             .into_iter()
@@ -293,6 +300,11 @@ async fn run(cli: Cli, cwd: PathBuf) -> Result<i32, String> {
         session_dir
     };
 
+    if cli.task.is_some() && (cli.resume.is_some() || cli.cont) && !ov.is_empty() {
+        let flags: Vec<String> = ov.keys().map(|k| k.replace('_', "-")).collect();
+        eprintln!("Ignored for a resumed session: {}.", flags.join(", "));
+    }
+
     if let Some(task) = cli.task {
         let prompt = if task == "-" {
             let mut s = String::new();
@@ -302,6 +314,18 @@ async fn run(cli: Cli, cwd: PathBuf) -> Result<i32, String> {
             task
         };
         let mut ag = Agent::open(&session_dir).map_err(|e| e.to_string())?;
+        if let Some(problem) = session::credentials_problem(&ag.cfg) {
+            // Before any request: the service would only answer 401.
+            if cli.json {
+                println!("{}", json!({ "schema": 1, "type": "result", "status": "error", "summary": problem }));
+            }
+            if ag.items.is_empty() {
+                let _ = session::delete_forever(&session_dir);
+            }
+            eprintln!("freehand: {problem}");
+            return Ok(2);
+        }
+        hooks::attach(&mut ag, &session::load_settings(), &cwd);
         let sid = session_dir
             .file_name()
             .unwrap_or_default()
@@ -359,6 +383,9 @@ async fn run(cli: Cli, cwd: PathBuf) -> Result<i32, String> {
                         } => {
                             json!({"schema": 1, "type": "compaction", "tokens_before": tokens_before, "estimated_after": estimated_after, "fallback": fallback, "error": error})
                         }
+                        AgentEvent::Retry { attempt, max, wait_s, reason } => {
+                            json!({"schema": 1, "type": "retry", "attempt": attempt, "max": max, "wait_s": wait_s, "reason": reason})
+                        }
                         AgentEvent::TurnEnd { status, summary } => {
                             json!({"schema": 1, "type": "result", "status": status, "summary": summary})
                         }
@@ -381,7 +408,9 @@ async fn run(cli: Cli, cwd: PathBuf) -> Result<i32, String> {
                             wait_s,
                             reason,
                         } => {
-                            eprintln!("[retry {attempt}/{max} in {wait_s:.1}s] {reason}");
+                            // 0 stands for no limit, as when the network is down
+                            let of = if max == 0 { String::new() } else { format!("/{max}") };
+                            eprintln!("[retry {attempt}{of} in {wait_s:.1}s] {reason}");
                         }
                         AgentEvent::CompactionStart { tokens_before, reason } => {
                             eprintln!("[compact] {tokens_before} tok ({reason})...");
@@ -398,9 +427,10 @@ async fn run(cli: Cli, cwd: PathBuf) -> Result<i32, String> {
         } else {
             prompt
         };
-        let out = ag.run_turn(&full, &[]).await?;
+        let out = ag.run_turn(&full, &[]).await;
         drop(ag);
-        let _ = logger.await;
+        let _ = logger.await; // the last events of a failed turn must come out too
+        let out = out?;
         if !cli.json {
             println!("{out}");
         }
@@ -462,6 +492,15 @@ fn read_line_prompt(label: &str) -> Result<String, String> {
     Ok(line.trim().to_string())
 }
 
+fn mcp_server(name: &str, cwd: &std::path::Path) -> Result<mcp::ServerSpec, String> {
+    let mut known = mcp::servers(cwd);
+    known.remove(name).ok_or_else(|| {
+        let names: Vec<String> = known.into_keys().collect();
+        let have = if names.is_empty() { "none is set up (`freehand mcp add`)".into() } else { names.join(", ") };
+        format!("Unknown MCP server `{name}`; available: {have}")
+    })
+}
+
 async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
     match cmd {
         Commands::Login {
@@ -500,10 +539,12 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 return Err(format!("Unknown service preset `{svc}` (or pass `--api-base`)"));
             }
             let target_auth = preset.map(|p| p.auth_mode).unwrap_or("api_key");
+            // A key for another address is never saved under a service's own name: it would replace that service's key.
+            let own_address = api_base.is_none() || preset.is_some_and(|p| Some(p.api_base) == api_base.as_deref());
             let target_env = key_env
-                .or_else(|| preset.map(|p| p.api_key_env.to_string()))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "OPENAI_API_KEY".into());
+                .or_else(|| preset.filter(|_| own_address).map(|p| p.api_key_env.to_string()))
+                .filter(|s| !s.is_empty() || target_auth == "google")
+                .ok_or("Name the environment variable that holds the key for this address with --key-env.")?;
             let mut target_base = api_base
                 .or_else(|| preset.map(|p| p.api_base.to_string()))
                 .unwrap_or_default();
@@ -543,10 +584,10 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 let _ = freehand_core::auth::google_access_token(false)
                     .await
                     .map_err(|e| e.to_string())?;
-                let _ = session::save_setting("provider", json!(target_prov));
-                let _ = session::save_setting("api_base", json!(target_base));
-                let _ = session::save_setting("auth", json!("google"));
-                let _ = session::save_setting("model", json!(target_model));
+                session::save_setting("provider", json!(target_prov))?;
+                session::save_setting("api_base", json!(target_base))?;
+                session::save_setting("auth", json!("google"))?;
+                session::save_setting("model", json!(target_model))?;
                 println!("Configured {} ({}) as default provider.", label, target_base);
                 return Ok(0);
             }
@@ -561,11 +602,11 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 .set_api_key(&target_env, Some(&key))
                 .map_err(|e| e.to_string())?;
             if default {
-                let _ = session::save_setting("provider", json!(target_prov));
-                let _ = session::save_setting("api_base", json!(target_base));
-                let _ = session::save_setting("api_key_env", json!(target_env));
-                let _ = session::save_setting("auth", json!(target_auth));
-                let _ = session::save_setting("model", json!(target_model));
+                session::save_setting("provider", json!(target_prov))?;
+                session::save_setting("api_base", json!(target_base))?;
+                session::save_setting("api_key_env", json!(target_env))?;
+                session::save_setting("auth", json!(target_auth))?;
+                session::save_setting("model", json!(target_model))?;
             }
             println!(
                 "Saved key {} for {} in {}",
@@ -627,23 +668,20 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                     cfg.api_key_env = (!preset.api_key_env.is_empty()).then(|| preset.api_key_env.to_string());
                     cfg.auth = preset.auth_mode.to_string();
                 } else {
+                    let kind = ProviderKind::from_name(p_id);
+                    if kind.as_str() != p_id {
+                        return Err(format!("Unknown provider `{p_id}`"));
+                    }
+                    if cfg.provider != p_id {
+                        cfg.api_base = kind.default_api_base().into();
+                        cfg.api_key_env = None;
+                        cfg.auth = "auto".into();
+                    }
                     cfg.provider = p_id.to_string();
                 }
             }
             let store = Store::default();
-            let tok = if cfg.auth == "google" {
-                auth::google_access_token(false).await.ok()
-            } else if cfg.auth == "chatgpt"
-                || (cfg.auth == "auto"
-                    && ProviderKind::from_name(&cfg.provider) == ProviderKind::Responses
-                    && store.has_login())
-            {
-                store.access_token(false).await.ok()
-            } else {
-                cfg.api_key_env
-                    .as_deref()
-                    .and_then(|e| store.resolve_api_key(e))
-            };
+            let tok = cfg.credential(&store, false).await.map_err(|e| e.to_string())?.0;
             match auth::list_models(tok.as_deref(), &cfg.api_base).await {
                 Ok(list) => {
                     for (slug, name) in list {
@@ -685,8 +723,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 md,
                 output,
             }) => {
-                let dir = session::resolve_session(&session_id)
-                    .ok_or_else(|| format!("Session {session_id:?} not found"))?;
+                let dir = session::find_session(&session_id)?;
                 let info = session::info(&dir);
                 let title = if info.title.is_empty() {
                     &info.id
@@ -709,8 +746,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 Ok(0)
             }
             Some(SessionsCmd::Rm { session_id }) => {
-                let dir = session::resolve_session(&session_id)
-                    .ok_or_else(|| format!("Session {session_id:?} not found"))?;
+                let dir = session::find_session(&session_id)?;
                 let dst = session::trash(&dir).map_err(|e| e.to_string())?;
                 println!("Moved session to {}", dst.display());
                 Ok(0)
@@ -722,48 +758,37 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
             verify,
         } => {
             let dir = match session_id {
-                Some(id) => {
-                    session::resolve_session(&id).ok_or_else(|| "Session not found".to_string())?
-                }
+                Some(id) => session::find_session(&id)?,
                 None => session::all_sessions()
                     .into_iter()
                     .next()
                     .map(|s| s.path)
                     .ok_or_else(|| "No sessions".to_string())?,
             };
-            let reader =
-                freehand_core::calltrace::Reader::open(&dir).map_err(|e| e.to_string())?;
+            let reader = freehand_core::calltrace::Reader::open(&dir);
             if verify {
-                let mut ok_n = 0usize;
-                for r in &reader.requests {
-                    if let Some(ref hash) = r.request_blob {
-                        let Some(val) = reader.resolve_request(r) else {
-                            return Err(format!("Missing blob `{hash}` for request #{}", r.seq));
-                        };
-                        let actual = freehand_core::calltrace::blob_hash(val);
-                        if &actual != hash {
-                            return Err(format!("Corrupt blob `{hash}` (actual `{actual}`) for request #{}", r.seq));
-                        }
-                        ok_n += 1;
-                    }
+                for n in reader.requests.keys() {
+                    reader.body(*n).map_err(|e| format!("Request #{n}: {e}"))?;
                 }
-                println!("Verified {} request blob(s) in {}.", ok_n, dir.display());
+                println!("Verified {} request(s) in {}.", reader.requests.len(), dir.display());
                 return Ok(0);
             }
-            for r in &reader.requests {
-                if request.is_none_or(|want| r.seq as u64 == want) {
-                    println!(
-                        "#{} turn={} model={} {:.2}s err={:?}",
-                        r.seq, r.turn, r.model, r.duration_s, r.error
-                    );
-                    if request.is_some() {
-                        if let Some(val) = reader.resolve_request(r) {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(val).unwrap_or_default()
-                            );
-                        }
-                    }
+            for (n, r) in &reader.requests {
+                if request.is_some_and(|want| want != *n) {
+                    continue;
+                }
+                let body = reader.body(*n)?;
+                let resp = reader.responses.get(n);
+                let outcome = match resp {
+                    Some(v) if v["ok"] == true => "ok".to_string(),
+                    Some(v) => format!("error: {}", v["error"].as_str().unwrap_or("unknown")),
+                    None => "no answer recorded".into(),
+                };
+                let secs = resp.and_then(|v| v["latency_s"].as_f64()).unwrap_or(0.0);
+                let model = body["model"].as_str().unwrap_or("?");
+                println!("#{n} turn={} model={model} items={} {secs:.2}s {outcome}", r.turn, r.items.len());
+                if request.is_some() {
+                    println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
                 }
             }
             Ok(0)
@@ -776,7 +801,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
         }
         Commands::Mcp { sub } => match sub.unwrap_or(McpCmd::List) {
             McpCmd::List => {
-                for (n, s) in mcp::servers() {
+                for (n, s) in mcp::servers(&cwd) {
                     println!("  {n:<18} {}", s.describe());
                 }
                 Ok(0)
@@ -793,7 +818,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                     .entry("mcp_servers")
                     .or_insert_with(|| json!({}))
                     .as_object_mut()
-                    .unwrap();
+                    .ok_or("mcp_servers in config.json must hold an object")?;
                 if let Some(u) = url {
                     let mut obj = serde_json::Map::new();
                     obj.insert("url".into(), json!(u));
@@ -837,58 +862,39 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 println!("Removed `{name}`.");
                 Ok(0)
             }
-            McpCmd::Tools { name, .. } => {
-                let spec = mcp::servers()
-                    .get(&name)
-                    .cloned()
-                    .ok_or_else(|| format!("Unknown MCP `{name}`"))?;
-                let tools = match mcp::try_daemon_call(&name, "tools", json!({})).await {
-                    Some(Ok(v)) => v["tools"].as_array().cloned().unwrap_or_default(),
-                    _ => mcp::list_tools_direct(&spec)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                };
+            McpCmd::Tools { name, tool, persistent } => {
+                let spec = mcp_server(&name, &cwd)?;
+                if persistent {
+                    mcp::start_daemon(&name, &spec, &cwd).await.map_err(|e| e.to_string())?;
+                }
+                let tools = mcp::list_tools(&name, &spec).await.map_err(|e| e.to_string())?;
+                if let Some(want) = tool {
+                    let t = tools
+                        .iter()
+                        .find(|t| t["name"] == want.as_str())
+                        .ok_or_else(|| format!("{name} has no tool `{want}`"))?;
+                    println!("{}", serde_json::to_string_pretty(t).unwrap_or_default());
+                    return Ok(0);
+                }
                 for t in tools {
-                    println!(
-                        "  {}: {}",
-                        t["name"].as_str().unwrap_or(""),
-                        t["description"].as_str().unwrap_or("")
-                    );
+                    let text = t["description"].as_str().unwrap_or("");
+                    println!("  {}: {}", t["name"].as_str().unwrap_or(""), text.lines().next().unwrap_or(""));
                 }
                 Ok(0)
             }
-            McpCmd::Call {
-                name,
-                tool,
-                args_json,
-                ..
-            } => {
-                let spec = mcp::servers()
-                    .get(&name)
-                    .cloned()
-                    .ok_or_else(|| format!("Unknown MCP `{name}`"))?;
-                let args: Value =
-                    serde_json::from_str(&args_json).map_err(|e| e.to_string())?;
-                let res = match mcp::try_daemon_call(
-                    &name,
-                    "call",
-                    json!({ "name": tool, "arguments": args.clone() }),
-                )
-                .await
-                {
-                    Some(Ok(v)) => v["result"].clone(),
-                    _ => mcp::call_tool_direct(&spec, &tool, args)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                };
+            McpCmd::Call { name, tool, args_json, persistent } => {
+                let spec = mcp_server(&name, &cwd)?;
+                let args: Value = serde_json::from_str(&args_json)
+                    .map_err(|e| format!("the arguments are not valid JSON: {e}"))?;
+                if persistent {
+                    mcp::start_daemon(&name, &spec, &cwd).await.map_err(|e| e.to_string())?;
+                }
+                let res = mcp::call_tool(&name, &spec, &tool, args).await.map_err(|e| e.to_string())?;
                 println!("{}", mcp::result_text(&res));
-                Ok(0)
+                Ok(i32::from(res["isError"] == true))
             }
             McpCmd::Daemon { name, idle_s } => {
-                let spec = mcp::servers()
-                    .get(&name)
-                    .cloned()
-                    .ok_or_else(|| format!("Unknown MCP `{name}`"))?;
+                let spec = mcp_server(&name, &cwd)?;
                 mcp::serve_daemon(&name, spec, idle_s)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -973,7 +979,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
                 .output()
                 .is_ok_and(|o| o.status.success());
             let mut env_notes = HashMap::new();
-            for k in ["HTTP_PROXY", "HTTPS_PROXY", "SSL_CERT_FILE"] {
+            for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "SSL_CERT_FILE"] {
                 if let Ok(v) = std::env::var(k) {
                     env_notes.insert(
                         k,
@@ -998,34 +1004,25 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
             Ok(0)
         }
         Commands::Gc { days, dry_run } => {
-            let root = win::home_dir().join("trash");
-            let cutoff = auth::now_epoch() - (days as f64) * 86400.0;
-            let mut removed = 0;
-            if let Ok(rd) = fs::read_dir(&root) {
-                for e in rd.flatten() {
-                    let p = e.path();
-                    if let Ok(meta) = e.metadata() {
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs_f64())
-                            .unwrap_or(cutoff);
-                        if mtime < cutoff {
-                            if dry_run {
-                                println!("would remove {}", p.display());
-                            } else if fs::remove_dir_all(&p).is_ok() {
-                                removed += 1;
-                            }
-                        }
-                    }
+            let mut n = 0;
+            for dir in session::expired_trash(days) {
+                if dry_run {
+                    println!("would remove {}", dir.display());
+                } else if let Err(e) = session::delete_forever(&dir) {
+                    eprintln!("could not remove {}: {e}", dir.display());
+                    continue;
                 }
+                n += 1;
             }
-            println!("GC complete (removed {removed}).");
+            println!("{} {n} session(s) from the trash.", if dry_run { "Would remove" } else { "Removed" });
             Ok(0)
         }
         Commands::Check { live } => {
-            session::read_settings()?;
+            let bad = session::unusable_settings(&session::read_settings()?);
+            if !bad.is_empty() {
+                println!("config.json: these settings have a value that cannot be used: {}", bad.join(", "));
+                return Ok(1);
+            }
             let cfg = session::new_config(Some(&cwd), true);
             if let Some(p) = session::credentials_problem(&cfg) {
                 println!("Config OK, credentials check: {p}");
@@ -1033,19 +1030,7 @@ async fn run_subcommand(cmd: Commands, cwd: PathBuf) -> Result<i32, String> {
             }
             if live {
                 let store = Store::default();
-                let tok = if cfg.auth == "google" {
-                    Some(auth::google_access_token(false).await.map_err(|e| e.to_string())?)
-                } else if cfg.auth == "chatgpt"
-                    || (cfg.auth == "auto"
-                        && ProviderKind::from_name(&cfg.provider) == ProviderKind::Responses
-                        && store.has_login())
-                {
-                    Some(store.access_token(false).await.map_err(|e| e.to_string())?)
-                } else {
-                    cfg.api_key_env
-                        .as_deref()
-                        .and_then(|e| store.resolve_api_key(e))
-                };
+                let tok = cfg.credential(&store, false).await.map_err(|e| e.to_string())?.0;
                 auth::list_models(tok.as_deref(), &cfg.api_base)
                     .await
                     .map_err(|e| format!("Live model check failed: {e}"))?;

@@ -24,10 +24,13 @@ pub fn list_connections() -> Vec<ConnectionProfile> {
     };
     map.iter()
         .filter_map(|(id, v)| {
-            let obj = v.as_object()?;
+            let name = v.get("name").and_then(Value::as_str).unwrap_or(id).to_string();
+            let models = v.get("models").cloned();
+            // upstream and the web interface keep the settings under `config`, the older shape beside the name
+            let obj = v.get("config").unwrap_or(v).as_object()?;
             Some(ConnectionProfile {
                 id: id.clone(),
-                name: obj.get("name").and_then(Value::as_str).unwrap_or(id).to_string(),
+                name,
                 provider: obj
                     .get("provider")
                     .and_then(Value::as_str)
@@ -36,7 +39,7 @@ pub fn list_connections() -> Vec<ConnectionProfile> {
                 api_base: obj.get("api_base").and_then(Value::as_str).map(ToOwned::to_owned),
                 api_key_env: obj.get("api_key_env").and_then(Value::as_str).map(ToOwned::to_owned),
                 model: obj.get("model").and_then(Value::as_str).map(ToOwned::to_owned),
-                models: obj.get("models").and_then(Value::as_array).map(|arr| {
+                models: models.as_ref().and_then(Value::as_array).map(|arr| {
                     arr.iter()
                         .filter_map(|m| m.as_str().map(ToOwned::to_owned))
                         .collect()
@@ -63,6 +66,7 @@ pub fn activate_connection(id: &str) -> Result<Map<String, Value>, String> {
         .unwrap_or_default();
     let profile = conns
         .get(id)
+        .map(|p| p.get("config").unwrap_or(p))
         .and_then(Value::as_object)
         .ok_or_else(|| format!("Connection {id:?} not found"))?;
     for k in ["provider", "api_base", "api_key_env", "model", "auth", "gateway"] {

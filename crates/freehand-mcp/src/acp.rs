@@ -2,22 +2,73 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use freehand_core::agent::{Agent, AgentEvent};
 use freehand_core::providers::StreamSignal;
-use freehand_session::{export, session};
+use freehand_core::win;
+use freehand_session::{export, hooks, session};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_SESSIONS: usize = 64;
 
 struct AcpSession {
     agent: Arc<tokio::sync::Mutex<Agent>>,
+    /// Kept outside the lock, which a running turn holds.
+    cancel: Arc<AtomicBool>,
+    /// The MCP servers the client asked for.
+    mcp: Vec<String>,
+}
+
+impl AcpSession {
+    fn open(dir: &Path, params: &Value) -> Result<Self, String> {
+        let mut agent = Agent::open(dir).map_err(|e| e.to_string())?;
+        let mcp = save_client_servers(dir, params).map_err(|e| e.to_string())?;
+        let cwd = PathBuf::from(&agent.cfg.workdir);
+        hooks::attach(&mut agent, &session::load_settings(), &cwd);
+        let cancel = agent.cancel.clone();
+        Ok(Self { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel, mcp })
+    }
+}
+
+/// Writes the client's MCP servers to the session folder, where `freehand mcp` finds them when the model runs it from
+/// bash in this session. Returns their names.
+fn save_client_servers(dir: &Path, params: &Value) -> io::Result<Vec<String>> {
+    let pairs = |v: &Value| -> Value {
+        let one = |p: &Value| Some((p["name"].as_str()?.to_string(), p["value"].clone()));
+        Value::Object(v.as_array().into_iter().flatten().filter_map(one).collect())
+    };
+    let mut servers = Map::new();
+    for s in params["mcpServers"].as_array().into_iter().flatten() {
+        let Some(name) = s["name"].as_str() else { continue };
+        let spec = if s["url"].is_string() {
+            json!({ "url": s["url"], "headers": pairs(&s["headers"]) })
+        } else {
+            json!({ "command": s["command"], "args": s["args"].as_array().cloned().unwrap_or_default(), "env": pairs(&s["env"]) })
+        };
+        servers.insert(name.to_string(), spec);
+    }
+    let names = servers.keys().cloned().collect();
+    if !servers.is_empty() {
+        win::atomic_write_json(&dir.join("mcp.json"), &json!({ "mcpServers": servers }))?;
+    }
+    Ok(names)
+}
+
+/// What the model gets before the first message of a session: the same context every other way to start one gives.
+fn first_message_context(agent: &Agent, client_servers: &[String]) -> String {
+    let cwd = PathBuf::from(&agent.cfg.workdir);
+    let trusted = agent.cfg.project_instructions == Some(true);
+    let mut names: Vec<String> = session::mcp_servers(&cwd, trusted).into_keys().collect();
+    names.extend(client_servers.iter().filter(|n| !names.contains(n)).cloned().collect::<Vec<_>>());
+    session::context_block_with_mcp(&cwd, trusted, &names)
 }
 
 /// Runs ACP v1 JSON-RPC loop synchronously reading stdin lines and emitting JSON-RPC replies/notifications to stdout.
@@ -63,36 +114,16 @@ pub async fn run_stdio() -> io::Result<()> {
                         .get("cwd")
                         .and_then(Value::as_str)
                         .map(PathBuf::from);
-                    match session::create(cwd.as_deref(), false, None, None) {
-                        Ok(dir) => match Agent::open(&dir) {
-                            Ok(mut ag) => {
-                                if let Some(srvs) = params.get("mcpServers").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-                                    let names: Vec<(String, String)> = srvs
-                                        .iter()
-                                        .filter_map(|s| {
-                                            let n = s.get("name").and_then(Value::as_str)?.to_string();
-                                            let t = s.get("command").or_else(|| s.get("url")).and_then(Value::as_str).unwrap_or("mcp").to_string();
-                                            Some((n, t))
-                                        })
-                                        .collect();
-                                    if !names.is_empty() {
-                                        let dir_path = cwd.unwrap_or_else(|| PathBuf::from(&ag.cfg.workdir));
-                                        let ctx = session::context_block_with_mcp(&dir_path, ag.cfg.project_instructions == Some(true), &names);
-                                        ag.notes.push(ctx);
-                                    }
-                                }
-                                let sid = dir.file_name().unwrap().to_string_lossy().into_owned();
-                                sessions.lock().await.insert(
-                                    sid.clone(),
-                                    AcpSession {
-                                        agent: Arc::new(tokio::sync::Mutex::new(ag)),
-                                    },
-                                );
-                                Ok(json!({ "sessionId": sid }))
-                            }
-                            Err(e) => Err((-32603, e.to_string())),
-                        },
-                        Err(e) => Err((-32603, e.to_string())),
+                    let opened = session::create(cwd.as_deref(), false, None, None)
+                        .map_err(|e| e.to_string())
+                        .and_then(|dir| Ok((AcpSession::open(&dir, &params)?, dir)));
+                    match opened {
+                        Ok((sess, dir)) => {
+                            let sid = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                            sessions.lock().await.insert(sid.clone(), sess);
+                            Ok(json!({ "sessionId": sid }))
+                        }
+                        Err(e) => Err((-32603, e)),
                     }
                 }
             }
@@ -103,22 +134,17 @@ pub async fn run_stdio() -> io::Result<()> {
                     .unwrap_or("")
                     .to_string();
                 match session::resolve_session(&sid) {
-                    Some(dir) => match Agent::open(&dir) {
-                        Ok(ag) => {
+                    Some(dir) => match AcpSession::open(&dir, &params) {
+                        Ok(sess) => {
                             for entry in export::timeline(&dir) {
                                 for n in timeline_to_acp_updates(&sid, &entry) {
                                     emit_json(&stdout, &json!({ "jsonrpc": "2.0", "method": "session/update", "params": n }));
                                 }
                             }
-                            sessions.lock().await.insert(
-                                sid.clone(),
-                                AcpSession {
-                                    agent: Arc::new(tokio::sync::Mutex::new(ag)),
-                                },
-                            );
+                            sessions.lock().await.insert(sid.clone(), sess);
                             Ok(json!({ "sessionId": sid }))
                         }
-                        Err(e) => Err((-32603, e.to_string())),
+                        Err(e) => Err((-32603, e)),
                     },
                     None => Err((-32602, format!("unknown session {sid:?}"))),
                 }
@@ -126,8 +152,7 @@ pub async fn run_stdio() -> io::Result<()> {
             "session/cancel" => {
                 let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
                 if let Some(sess) = sessions.lock().await.get(sid) {
-                    let ag = sess.agent.lock().await;
-                    ag.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    sess.cancel.store(true, Ordering::SeqCst);
                 }
                 Ok(json!({}))
             }
@@ -138,8 +163,8 @@ pub async fn run_stdio() -> io::Result<()> {
                     .unwrap_or("")
                     .to_string();
                 let (text, images) = extract_prompt_parts(&params);
-                let agent_opt = sessions.lock().await.get(&sid).map(|s| s.agent.clone());
-                if let (Some(ag_arc), Some(req_id)) = (agent_opt, id.clone()) {
+                let agent_opt = sessions.lock().await.get(&sid).map(|s| (s.agent.clone(), s.mcp.clone()));
+                if let (Some((ag_arc, mcp)), Some(req_id)) = (agent_opt, id.clone()) {
                     let out_clone = stdout.clone();
                     tokio::spawn(async move {
                         let mut ag = ag_arc.lock().await;
@@ -151,15 +176,20 @@ pub async fn run_stdio() -> io::Result<()> {
                                 if let Some(update) = to_acp_update(&sid_ev, &ev) {
                                     emit_json(&out_ev, &json!({ "jsonrpc": "2.0", "method": "session/update", "params": update }));
                                 }
+                                if matches!(ev, AgentEvent::TurnEnd { .. }) {
+                                    break;
+                                }
                             }
                         });
                         let img_refs: Vec<(&str, &[u8])> = images
                             .iter()
                             .map(|(n, b)| (n.as_str(), b.as_slice()))
                             .collect();
+                        let text = if ag.items.is_empty() { first_message_context(&ag, &mcp) + &text } else { text };
                         let res = ag.run_turn(&text, &img_refs).await;
-                        let cancelled = ag.cancel.load(std::sync::atomic::Ordering::SeqCst);
-                        fwd.abort();
+                        let cancelled = ag.cancel.load(Ordering::SeqCst) || ag.meta.status == "interrupted";
+                        // Every update goes out before the answer that ends the turn.
+                        let _ = tokio::time::timeout(Duration::from_secs(2), fwd).await;
                         let payload = match res {
                             Ok(_) if cancelled => json!({ "jsonrpc": "2.0", "id": req_id, "result": { "stopReason": "cancelled" } }),
                             Ok(_) => json!({ "jsonrpc": "2.0", "id": req_id, "result": { "stopReason": "end_turn" } }),
@@ -299,5 +329,34 @@ fn to_acp_update(sid: &str, ev: &AgentEvent) -> Option<Value> {
             }
         })),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_servers_are_saved_where_bash_finds_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = json!({ "mcpServers": [
+            { "name": "files", "command": "npx", "args": ["-y", "x"], "env": [{ "name": "T", "value": "1" }] },
+            { "name": "docs", "type": "http", "url": "https://example.com/mcp", "headers": [] }
+        ] });
+        assert_eq!(save_client_servers(dir.path(), &params).unwrap(), ["docs", "files"]);
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(saved["mcpServers"]["files"]["env"]["T"], "1");
+        assert_eq!(saved["mcpServers"]["docs"]["url"], "https://example.com/mcp");
+    }
+
+    #[tokio::test]
+    async fn cancel_does_not_wait_for_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::open(&dir.path().join("sessions").join("s")).unwrap();
+        let cancel = agent.cancel.clone();
+        let sess = AcpSession { agent: Arc::new(tokio::sync::Mutex::new(agent)), cancel, mcp: Vec::new() };
+        let turn = sess.agent.lock().await; // as a running turn holds it
+        sess.cancel.store(true, Ordering::SeqCst);
+        assert!(turn.cancel.load(Ordering::SeqCst));
     }
 }

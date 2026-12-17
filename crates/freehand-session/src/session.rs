@@ -38,6 +38,7 @@ pub fn services() -> &'static [ServicePreset] {
         ServicePreset { id: "openai", label: "OpenAI", provider: providers::RESPONSES, api_key_env: "OPENAI_API_KEY", api_base: "https://api.openai.com/v1", default_model: "gpt-6-astra", auth_mode: "api_key", deployment: false },
         ServicePreset { id: "anthropic", label: "Anthropic", provider: providers::ANTHROPIC, api_key_env: "ANTHROPIC_API_KEY", api_base: "https://api.anthropic.com", default_model: "claude-opus-5-5", auth_mode: "api_key", deployment: false },
         ServicePreset { id: "openrouter", label: "OpenRouter", provider: providers::CHAT, api_key_env: "OPENROUTER_API_KEY", api_base: "https://openrouter.ai/api/v1", default_model: "anthropic/claude-opus-5.5", auth_mode: "api_key", deployment: false },
+        ServicePreset { id: "aimlapi", label: "AI/ML API", provider: providers::CHAT, api_key_env: "AIMLAPI_API_KEY", api_base: "https://api.aimlapi.com/v1", default_model: "anthropic/claude-opus-5.5", auth_mode: "api_key", deployment: false },
         ServicePreset { id: "gemini", label: "Google Gemini", provider: providers::CHAT, api_key_env: "GEMINI_API_KEY", api_base: "https://generativelanguage.googleapis.com/v1beta/openai", default_model: "gemini-4-neon", auth_mode: "api_key", deployment: false },
         ServicePreset { id: "deepseek", label: "DeepSeek", provider: providers::CHAT, api_key_env: "DEEPSEEK_API_KEY", api_base: "https://api.deepseek.com/v1", default_model: "deepseek-v4-pro", auth_mode: "api_key", deployment: false },
         ServicePreset { id: "kimi", label: "Moonshot Kimi", provider: providers::CHAT, api_key_env: "MOONSHOT_API_KEY", api_base: "https://api.moonshot.ai/v1", default_model: "kimi-k3.1-pro", auth_mode: "api_key", deployment: false },
@@ -144,10 +145,17 @@ pub fn write_settings(map: &Map<String, Value>) -> Result<(), String> {
 }
 
 pub fn save_setting(key: &str, value: Value) -> Result<(), String> {
+    update_settings(|map| {
+        map.insert(key.to_string(), value);
+    })
+}
+
+/// Changes `config.json` under its lock. Fails, and leaves the file alone, when the file is not valid JSON.
+pub fn update_settings(change: impl FnOnce(&mut Map<String, Value>)) -> Result<(), String> {
     let _lock = win::FileLock::acquire(&win::home_dir().join("config.lock"), false)
         .map_err(|e| e.to_string())?;
     let mut map = read_settings()?;
-    map.insert(key.to_string(), value);
+    change(&mut map);
     win::atomic_write_json(&settings_path(), &Value::Object(map)).map_err(|e| e.to_string())
 }
 
@@ -159,34 +167,37 @@ pub fn project_key(cwd: &Path) -> String {
     stripped.to_string()
 }
 
+/// The folder a trust decision is recorded for: the repository `cwd` is in, or `cwd` itself.
+fn trust_key(cwd: &Path) -> String {
+    project_key(&git_root(cwd).unwrap_or_else(|| cwd.to_path_buf()))
+}
+
 pub fn trust(cwd: &Path) -> Option<bool> {
-    let settings = load_settings();
+    trust_in(&load_settings(), &[project_key(cwd), trust_key(cwd)])
+}
+
+/// The decision for the first of `keys` that has one. Both forms are read: the original's `"trusted"` and the
+/// `{"trusted": true}` this port wrote up to 0.1.5. NTFS paths ignore case.
+fn trust_in(settings: &Map<String, Value>, keys: &[String]) -> Option<bool> {
     let projects = settings.get("projects")?.as_object()?;
-    let key = project_key(cwd);
-    if let Some(val) = projects.get(&key).and_then(|p| p.get("trusted")).and_then(Value::as_bool) {
-        return Some(val);
-    }
-    // Windows NTFS paths are case-insensitive; fallback to case-insensitive match
-    for (k, v) in projects {
-        if k.eq_ignore_ascii_case(&key) {
-            if let Some(b) = v.get("trusted").and_then(Value::as_bool) {
-                return Some(b);
-            }
-        }
-    }
-    None
+    keys.iter().find_map(|key| {
+        projects.iter().filter(|(k, _)| k.eq_ignore_ascii_case(key)).find_map(|(_, v)| match v.as_str() {
+            Some("trusted") => Some(true),
+            Some("untrusted") => Some(false),
+            _ => v.get("trusted")?.as_bool(),
+        })
+    })
 }
 
 pub fn set_trust(cwd: &Path, trusted: bool) -> Result<(), String> {
-    let key = project_key(cwd);
-    let mut settings = read_settings()?;
-    let projects = settings
-        .entry("projects")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| "projects in config.json must be object".to_string())?;
-    projects.insert(key, json!({ "trusted": trusted, "ts": now_epoch() }));
-    write_settings(&settings)
+    let (folder, key) = (project_key(cwd), trust_key(cwd));
+    update_settings(|map| {
+        let mut projects = map.get("projects").and_then(Value::as_object).cloned().unwrap_or_default();
+        // An older decision for the subfolder itself would otherwise win over this one.
+        projects.retain(|k, _| !k.eq_ignore_ascii_case(&folder) && !k.eq_ignore_ascii_case(&key));
+        projects.insert(key, json!(if trusted { "trusted" } else { "untrusted" }));
+        map.insert("projects".into(), Value::Object(projects));
+    })
 }
 
 /// Safely finds git top-level root without executing `.git/config` hooks or fsmonitor commands.
@@ -311,49 +322,50 @@ fn git_branch(cwd: &Path) -> Option<String> {
     (!b.is_empty()).then_some(b)
 }
 
-fn configured_mcp_servers(cwd: &Path, project: bool) -> Vec<(String, String)> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
-    let mut paths = vec![win::home_dir().join("mcp.json")];
+/// Every MCP server a session in `cwd` can use, by name: `mcp_servers` in `config.json`, then `mcp.json` in the home
+/// folder, then `.freehand/mcp.json` of a trusted project (`project`), then the servers an ACP client gave the session
+/// this process runs in. A later one replaces an earlier one of the same name.
+pub fn mcp_servers(cwd: &Path, project: bool) -> BTreeMap<String, Value> {
+    let mut out: BTreeMap<String, Value> = BTreeMap::new();
+    let mut add = |servers: Option<&Value>| {
+        for (name, spec) in servers.and_then(Value::as_object).into_iter().flatten() {
+            if spec["url"].is_string() || spec["command"].is_string() {
+                out.insert(name.clone(), spec.clone());
+            }
+        }
+    };
+    add(load_settings().get("mcp_servers"));
+    let mut files = vec![win::home_dir().join("mcp.json")];
     if project {
-        if let Some(root) = git_root(cwd) {
-            if root != cwd {
-                paths.push(root.join(".freehand").join("mcp.json"));
-            }
-        }
-        paths.push(cwd.join(".freehand").join("mcp.json"));
+        files.extend(git_root(cwd).filter(|root| root != cwd).map(|root| root.join(".freehand").join("mcp.json")));
+        files.push(cwd.join(".freehand").join("mcp.json"));
     }
-    for path in paths {
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let servers = val
-            .get("mcpServers")
-            .or_else(|| val.get("servers"))
-            .unwrap_or(&val);
-        if let Some(obj) = servers.as_object() {
-            for (name, spec) in obj {
-                let kind = if spec.get("url").is_some() {
-                    spec.get("url").and_then(Value::as_str).unwrap_or("http").to_string()
-                } else {
-                    spec.get("command").and_then(Value::as_str).unwrap_or("stdio").to_string()
-                };
-                map.insert(name.clone(), kind);
-            }
-        }
+    files.extend(std::env::var_os("FREEHAND_SESSION").map(|dir| PathBuf::from(dir).join("mcp.json")));
+    for path in files {
+        let Ok(raw) = fs::read_to_string(&path) else { continue };
+        let Ok(val) = serde_json::from_str::<Value>(strip_bom(&raw)) else { continue };
+        add(val.get("mcpServers").or_else(|| val.get("servers")).or(Some(&val)));
     }
-    map.into_iter().collect()
+    out
+}
+
+/// How bash calls this program: by name when it is installed, else by its full path.
+fn freehand_command() -> String {
+    if win::which_in_path("freehand.exe").is_some() {
+        return "freehand".into();
+    }
+    std::env::current_exe()
+        .map(|p| format!("\"{}\"", p.to_string_lossy().replace('\\', "/")))
+        .unwrap_or_else(|_| "freehand".into())
 }
 
 /// Builds the structured XML `<context>` prepended to the first user message in a session.
 pub fn context_block(cwd: &Path, project: bool) -> String {
-    let mcp = configured_mcp_servers(cwd, project);
-    context_block_with_mcp(cwd, project, &mcp)
+    let names: Vec<String> = mcp_servers(cwd, project).into_keys().collect();
+    context_block_with_mcp(cwd, project, &names)
 }
 
-pub fn context_block_with_mcp(cwd: &Path, project: bool, mcp_servers: &[(String, String)]) -> String {
+pub fn context_block_with_mcp(cwd: &Path, project: bool, mcp_servers: &[String]) -> String {
     let mut sections = Vec::new();
     let shell = win::resolve_shell();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -419,12 +431,12 @@ pub fn context_block_with_mcp(cwd: &Path, project: bool, mcp_servers: &[(String,
         sections.push(format!("<skills>\n{}\n</skills>", lines.join("\n")));
     }
     if !mcp_servers.is_empty() {
-        let lines: Vec<String> = mcp_servers
-            .iter()
-            .map(|(name, target)| format!("- {name} ({target})"))
-            .collect();
+        let lines: Vec<String> = mcp_servers.iter().map(|name| format!("- {name}")).collect();
+        let command = format!("{} mcp", freehand_command());
         sections.push(format!(
-            "<mcp>\nConfigured MCP servers (inspect/invoke via `freehand mcp list <server>` and `freehand mcp call <server> <tool> '{{...}}'` in bash):\n{}\n</mcp>",
+            "<mcp_servers>\nMCP servers the person has set up, reached from bash: `{command} tools <server>` lists a \
+             server's tools, `{command} tools <server> <tool>` shows one with its input schema, and \
+             `{command} call <server> <tool> '<JSON arguments>'` calls it.\n{}\n</mcp_servers>",
             lines.join("\n")
         ));
     }
@@ -492,39 +504,104 @@ pub fn new_config(cwd: Option<&Path>, interactive: bool) -> AgentConfig {
     config_from_settings(&load_settings(), cwd, interactive)
 }
 
-/// A new session's config from the user's settings. Only the settings named here carry over, so a key left out of
-/// this list is silently ignored; add a key here when `config.json` should be able to set it.
+/// The settings of `config.json` that a new session takes over as they are.
+const SESSION_SETTINGS: &[&str] = &[
+    "model",
+    "provider",
+    "api_base",
+    "api_key_env",
+    "auth",
+    "accounts",
+    "reasoning_effort",
+    "reasoning_summary",
+    "progress_updates",
+    "max_turns",
+    "max_cost_usd",
+    "pricing_per_token",
+    "bash_timeout_s",
+    "tool_output_max_chars",
+    "image_max_bytes",
+    "context_window",
+    "max_output_tokens",
+    "service_tier",
+    "request_extra",
+    "send_reasoning",
+    "compaction",
+    "shell_environment_policy",
+    "retry_budget_s",
+    "request_max_retries",
+    "stream_max_retries",
+    "unbounded_connection_retries",
+    "stream_idle_timeout_ms",
+    "cache_keepalive_s",
+    "cache_keepalive_max",
+    "mid_turn_steering",
+];
+
+/// The settings that belong to the configured provider, so not to another one chosen for one session.
+const PROVIDER_SETTINGS: &[&str] = &[
+    "model",
+    "api_base",
+    "auth",
+    "api_key_env",
+    "accounts",
+    "request_extra",
+    "context_window",
+    "max_output_tokens",
+    "image_max_bytes",
+    "service_tier",
+    "pricing_per_token",
+    "gateway",
+];
+
+/// Puts `settings` on `cfg` one by one, and returns the names of those with a value that cannot be used.
+fn apply_settings(cfg: &mut AgentConfig, settings: &Map<String, Value>) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut current = serde_json::to_value(&*cfg).unwrap_or_default();
+    for key in SESSION_SETTINGS {
+        let Some(val) = settings.get(*key).filter(|v| !v.is_null()) else { continue };
+        let usable = match *key {
+            "max_turns" => val.as_u64().is_some_and(|n| n > 0),
+            "max_cost_usd" => val.as_f64().is_some_and(|n| n > 0.0),
+            _ => true,
+        };
+        let before = std::mem::replace(&mut current[*key], val.clone());
+        match serde_json::from_value(current.clone()) {
+            Ok(next) if usable => *cfg = next,
+            _ => {
+                current[*key] = before;
+                bad.push((*key).to_string());
+            }
+        }
+    }
+    bad
+}
+
+/// The settings in `config.json` whose value a session ignores because it cannot be used.
+pub fn unusable_settings(settings: &Map<String, Value>) -> Vec<String> {
+    apply_settings(&mut AgentConfig::default(), settings)
+}
+
+/// A new session's config from the person's settings.
 pub fn config_from_settings(settings: &Map<String, Value>, cwd: Option<&Path>, interactive: bool) -> AgentConfig {
     let mut cfg = AgentConfig::default();
-    if let Some(n) = settings.get("max_turns").and_then(Value::as_u64).filter(|n| *n > 0) {
-        cfg.max_turns = Some(n);
-    }
-    if let Some(c) = settings.get("max_cost_usd").and_then(Value::as_f64).filter(|c| *c > 0.0) {
-        cfg.max_cost_usd = Some(c);
-    }
-    if let Some(dir) = cwd {
-        cfg.workdir = dir.to_string_lossy().into_owned();
-    }
     if interactive {
         cfg.progress_updates = true;
+        cfg.max_turns = None; // the person can interrupt at any time
+        cfg.reasoning_summary = Some("auto".into());
     }
-    if let Some(m) = settings.get("model").and_then(Value::as_str) {
-        cfg.model = m.to_string();
-    }
+    let named = |k: &str| settings.get(k).is_some_and(|v| !v.is_null());
     if let Some(p) = settings.get("provider").and_then(Value::as_str) {
-        cfg.provider = p.to_string();
+        let prov = ProviderKind::from_name(p);
+        cfg.api_base = prov.default_api_base().into();
+        if prov == ProviderKind::Anthropic {
+            cfg.model = "claude-opus-5-5".into();
+        }
     }
-    if let Some(b) = settings.get("api_base").and_then(Value::as_str) {
-        cfg.api_base = b.to_string();
-    }
-    if let Some(k) = settings.get("api_key_env").and_then(Value::as_str) {
-        cfg.api_key_env = Some(k.to_string());
-    }
-    if let Some(a) = settings.get("auth").and_then(Value::as_str) {
-        cfg.auth = a.to_string();
-    }
-    if let Some(e) = settings.get("reasoning_effort").and_then(Value::as_str) {
-        cfg.reasoning_effort = e.to_string();
+    apply_settings(&mut cfg, settings);
+    if let Some(dir) = cwd {
+        cfg.workdir = dir.to_string_lossy().into_owned();
+        cfg.project_instructions = Some(trust(dir) == Some(true));
     }
     if let Some(gw) = settings.get("gateway").filter(|v| !v.is_null()) {
         cfg.gateway = Some(gw.clone());
@@ -539,13 +616,30 @@ pub fn config_from_settings(settings: &Map<String, Value>, cwd: Option<&Path>, i
     if let Some(cid) = settings.get("active_connection").and_then(Value::as_str) {
         cfg.connection_id = Some(cid.to_string());
     }
-    if cfg.context_window.is_none() {
+    if !named("context_window") {
         cfg.context_window = context_window(&cfg.model);
     }
-    if let Some(dir) = cwd {
-        cfg.project_instructions = Some(trust(dir) == Some(true));
-    }
     cfg
+}
+
+/// A new session's config when some settings are given for this session only, such as `-m` or `--provider`.
+fn config_with_overrides(
+    mut settings: Map<String, Value>,
+    cwd: Option<&Path>,
+    interactive: bool,
+    overrides: &Map<String, Value>,
+) -> AgentConfig {
+    if let Some(p) = overrides.get("provider").and_then(Value::as_str) {
+        settings.remove("gateway");
+        if settings.get("provider").and_then(Value::as_str).unwrap_or(providers::RESPONSES) != p {
+            settings.retain(|k, _| !PROVIDER_SETTINGS.contains(&k.as_str()));
+        }
+    }
+    if overrides.contains_key("model") {
+        settings.remove("context_window"); // it was set for the other model
+    }
+    settings.extend(overrides.clone());
+    config_from_settings(&settings, cwd, interactive)
 }
 
 pub fn credentials_problem(cfg: &AgentConfig) -> Option<String> {
@@ -553,8 +647,7 @@ pub fn credentials_problem(cfg: &AgentConfig) -> Option<String> {
         return None;
     }
     let store = Store::default();
-    let prov = ProviderKind::from_name(&cfg.provider);
-    if cfg.auth == "chatgpt" || (cfg.auth == "auto" && prov == ProviderKind::Responses && store.has_login()) {
+    if cfg.plan_signs(&store) {
         return if store.has_login() {
             None
         } else {
@@ -568,15 +661,7 @@ pub fn credentials_problem(cfg: &AgentConfig) -> Option<String> {
             Some("Not signed in to Google Cloud (`gcloud auth application-default login`)".into())
         };
     }
-    let env_opt = cfg
-        .api_key_env
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let k = prov.default_key_env();
-            (!k.is_empty()).then_some(k)
-        });
-    if let Some(env) = env_opt {
+    if let Some(env) = cfg.key_env() {
         if store.resolve_api_key(env).is_some() {
             return None;
         }
@@ -627,11 +712,12 @@ pub fn create(
     fs::create_dir_all(dir.join(".state"))?;
     fs::create_dir_all(dir.join("log").join("outputs"))?;
 
-    let mut cfg_val = serde_json::to_value(new_config(cwd, interactive)).unwrap();
-    if let (Some(ov), Some(obj)) = (overrides, cfg_val.as_object_mut()) {
-        for (k, v) in ov {
-            obj.insert(k.clone(), v.clone());
-        }
+    let none = Map::new();
+    let overrides = overrides.unwrap_or(&none);
+    let cfg = config_with_overrides(load_settings(), cwd, interactive, overrides);
+    let mut cfg_val = serde_json::to_value(cfg).unwrap();
+    for (k, v) in overrides {
+        cfg_val[k.as_str()] = v.clone();
     }
     win::atomic_write_json(&dir.join("config.json"), &cfg_val)?;
 
@@ -748,7 +834,7 @@ fn fallback_title(session_dir: &Path) -> String {
     for item in arr.into_iter().flatten() {
         if item.get("role").and_then(Value::as_str) == Some("user") {
             let txt = freehand_core::compaction::text_of_content(item.get("content"));
-            let clean = txt.trim();
+            let clean = crate::export::user_text(&txt);
             if !clean.is_empty() && !clean.starts_with("[harness]") {
                 let first = clean.lines().next().unwrap_or(clean).trim();
                 return first.chars().take(80).collect();
@@ -784,15 +870,60 @@ pub fn for_cwd(cwd: &Path) -> Vec<SessionInfo> {
         .collect()
 }
 
-pub fn resolve_session(id_or_prefix: &str) -> Option<PathBuf> {
+/// Whether `id` can be the name of a session folder. Ids come from command lines and from the browser, so a path, `..`
+/// or an empty one must never reach the file system.
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// The session with this id, or the only one whose id starts with it.
+pub fn find_session(id_or_prefix: &str) -> Result<PathBuf, String> {
+    if !valid_session_id(id_or_prefix) {
+        return Err(format!("{id_or_prefix:?} is not a session id"));
+    }
     let exact = sessions_dir().join(id_or_prefix);
     if exact.is_dir() {
-        return Some(exact);
+        return Ok(exact);
     }
-    all_sessions()
-        .into_iter()
-        .find(|s| s.id.starts_with(id_or_prefix))
-        .map(|s| s.path)
+    let names = fs::read_dir(sessions_dir()).into_iter().flatten().flatten().filter(|e| e.path().is_dir());
+    let found: Vec<PathBuf> =
+        names.filter(|e| e.file_name().to_string_lossy().starts_with(id_or_prefix)).map(|e| e.path()).collect();
+    match found.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(format!("Session {id_or_prefix:?} not found")),
+        many => Err(format!("{} sessions start with {id_or_prefix:?}; give more of the id", many.len())),
+    }
+}
+
+pub fn resolve_session(id_or_prefix: &str) -> Option<PathBuf> {
+    find_session(id_or_prefix).ok()
+}
+
+/// Removes a session folder (usually one in the trash) and its call trace for good.
+pub fn delete_forever(session_dir: &Path) -> std::io::Result<()> {
+    let id = read_info_file(session_dir)["id"].as_str().unwrap_or("").to_string();
+    fs::remove_dir_all(session_dir)?;
+    if valid_session_id(&id) && !sessions_dir().join(&id).exists() {
+        let _ = fs::remove_dir_all(freehand_core::calltrace::trace_dir(&sessions_dir().join(&id)));
+    }
+    Ok(())
+}
+
+/// The trashed sessions that were deleted more than `days` days ago.
+pub fn expired_trash(days: u64) -> Vec<PathBuf> {
+    let age = std::time::Duration::from_secs(days * 86_400);
+    let old = |p: &Path| {
+        // The mark is written when the session is deleted; the folder's own time is that of its last file change.
+        fs::metadata(p.join(".state").join("trashed_at"))
+            .or_else(|_| fs::metadata(p))
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e > age))
+    };
+    let entries = fs::read_dir(win::home_dir().join("trash")).into_iter().flatten().flatten();
+    entries.map(|e| e.path()).filter(|p| p.is_dir() && old(p)).collect()
 }
 
 pub fn set_title(session_dir: &Path, title: &str) -> std::io::Result<()> {
@@ -949,20 +1080,8 @@ pub async fn auto_title(session_dir: &Path, cfg: &AgentConfig, user_text: &str, 
     }
     let store = Store::default();
     let prov = ProviderKind::from_name(&cfg.provider);
-    let is_chatgpt = cfg.auth == "chatgpt"
-        || (cfg.auth == "auto"
-            && prov == ProviderKind::Responses
-            && cfg.api_base.trim_end_matches('/') == ProviderKind::Responses.default_api_base()
-            && store.has_login());
-    let token = if cfg.auth == "none" {
-        None
-    } else if is_chatgpt {
-        store.access_token(false).await.ok()
-    } else if let Some(env) = cfg.api_key_env.as_deref() {
-        store.resolve_api_key(env)
-    } else {
-        None
-    };
+    let (token, auth_mode) = cfg.credential(&store, false).await.ok()?;
+    let is_chatgpt = auth_mode == "chatgpt";
     let sid = session_dir
         .file_name()
         .and_then(|n| n.to_str())
@@ -978,7 +1097,7 @@ pub async fn auto_title(session_dir: &Path, cfg: &AgentConfig, user_text: &str, 
         model: &cfg.model,
         api_base: &cfg.api_base,
         token: token.as_deref(),
-        auth_mode: &cfg.auth,
+        auth_mode: &auth_mode,
         is_chatgpt_plan: is_chatgpt,
         session_id: sid,
         prompt: "You generate very short session titles (3-6 words, plain text, no quotes).",
@@ -1103,6 +1222,49 @@ mod tests {
         assert_eq!(fm.get("name").map(String::as_str), Some("demo"));
         assert_eq!(fm.get("description").map(String::as_str), Some("A skill"));
         assert_eq!(strip_bom("plain"), "plain");
+    }
+
+    #[test]
+    fn session_ids_cannot_be_paths() {
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", "C:", "C:/x", ".state", "x."] {
+            assert!(!valid_session_id(bad), "{bad:?}");
+            assert!(resolve_session(bad).is_none(), "{bad:?}");
+        }
+        assert!(valid_session_id("20261216-101500-a1b2c3"));
+    }
+
+    #[test]
+    fn settings_reach_a_session_and_overrides_pick_the_route() {
+        let set = |v: Value| -> Map<String, Value> { serde_json::from_value(v).unwrap() };
+        let s = set(json!({
+            "bash_timeout_s": 30, "service_tier": "flex", "compaction": { "enabled": true, "threshold_tokens": 9000 },
+            "shell_environment_policy": { "exclude": ["SECRET_*"] }, "stream_max_retries": "many",
+            "gateway": { "api_base": "https://gw/v1", "anthropic_api_base": "https://gw/anthropic", "api_key_env": "GW" }
+        }));
+        let cfg = config_from_settings(&s, None, false);
+        assert_eq!((cfg.bash_timeout_s, cfg.service_tier.as_deref()), (30, Some("flex")));
+        assert_eq!(cfg.compaction.threshold_tokens, Some(9000));
+        assert_eq!(cfg.compaction.keep_recent_tokens, 20_000);
+        assert!(cfg.shell_environment_policy.is_some());
+        assert_eq!(unusable_settings(&s), ["stream_max_retries"]);
+
+        let routed = config_with_overrides(s.clone(), None, false, &set(json!({ "model": "claude-opus-5-5" })));
+        assert_eq!((routed.provider.as_str(), routed.api_base.as_str()), (providers::ANTHROPIC, "https://gw/anthropic"));
+
+        let mine = set(json!({ "api_base": "http://localhost:1234/v1", "api_key_env": "LOCAL", "model": "local" }));
+        let other = config_with_overrides(mine, None, false, &set(json!({ "provider": "anthropic" })));
+        assert_eq!(other.api_base, "https://api.anthropic.com");
+        assert_eq!(other.key_env(), Some("ANTHROPIC_API_KEY"));
+        assert_eq!(other.model, "claude-opus-5-5");
+    }
+
+    #[test]
+    fn trust_is_read_in_both_forms() {
+        let s: Map<String, Value> = serde_json::from_value(json!({ "projects": {
+            "C:\\New": "trusted", "C:\\No": "untrusted", "C:\\Old": { "trusted": true }, "C:\\Odd": 5
+        } })).unwrap();
+        let at = |k: &str| trust_in(&s, &[k.to_string()]);
+        assert_eq!((at("c:\\new"), at("C:\\No"), at("C:\\Old"), at("C:\\Odd")), (Some(true), Some(false), Some(true), None));
     }
 
     #[test]

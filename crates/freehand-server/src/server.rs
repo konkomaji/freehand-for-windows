@@ -27,7 +27,7 @@ use freehand_core::auth::{self, random_urlsafe, Store};
 use freehand_core::win;
 use freehand_mcp::mcp;
 use freehand_session::{catalog, session, usercommands};
-use freehand_winpty::workbench::Workbench;
+use freehand_winpty::workbench::{self, Place, Workbench};
 
 use crate::assets;
 use crate::controller::Controller;
@@ -55,7 +55,7 @@ pub struct HubState {
 impl HubState {
     pub fn new(default_cwd: PathBuf) -> Self {
         Self {
-            workbench: Arc::new(Workbench::new(default_cwd.clone())),
+            workbench: Arc::new(Workbench::default()),
             default_cwd,
             token: random_urlsafe(24),
             build_id: env!("CARGO_PKG_VERSION").to_string(),
@@ -113,6 +113,27 @@ impl HubState {
         })?;
         guard.insert(sid.to_string(), c.clone());
         Ok(c)
+    }
+
+    /// Where a workbench action acts: the page names a conversation or a folder, the server works out the rest.
+    pub async fn place(&self, session: &str, folder: &str) -> Result<Option<Place>, (StatusCode, Json<Value>)> {
+        let (session, session_dir, cwd) = if !session.is_empty() {
+            let c = self.controller(session).await?;
+            (Some(c.id.clone()), Some(c.dir.clone()), c.cwd.clone())
+        } else if !folder.is_empty() {
+            let dir = fs::canonicalize(folder).ok().filter(|p| p.is_dir()).ok_or_else(|| {
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": "That folder does not exist.", "code": "workbench" })))
+            })?;
+            (None, None, dir)
+        } else {
+            return Ok(None);
+        };
+        let busy = self.controllers.lock().await.values()
+            .filter(|c| c.busy.load(std::sync::atomic::Ordering::SeqCst))
+            .map(|c| workbench::real(&c.cwd))
+            .collect();
+        let project = Some(session::project_key(&cwd));
+        Ok(Some(Place { session, session_dir, cwd, project, busy }))
     }
 }
 
@@ -327,10 +348,12 @@ async fn api_workbench_get(
     AxumPath(action): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ask = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+    let place = hub.place(ask("session"), ask("folder")).await?;
     hub.workbench
-        .get(&action, &q)
+        .get(&action, &q, place.as_ref())
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.message, "code": e.code }))))
+        .map_err(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({ "error": e.message, "code": e.code }))))
 }
 
 async fn api_workbench_post(
@@ -338,10 +361,12 @@ async fn api_workbench_post(
     AxumPath(action): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let ask = |k: &str| body[k].as_str().unwrap_or("");
+    let place = hub.place(ask("session"), ask("folder")).await?;
     hub.workbench
-        .post(&action, &body)
+        .post(&action, &body, place.as_ref())
         .map(Json)
-        .map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": e.message, "code": e.code }))))
+        .map_err(|e| (StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({ "error": e.message, "code": e.code }))))
 }
 
 async fn api_state(
@@ -404,13 +429,10 @@ async fn api_models(
         .unwrap_or_else(|| hub.default_cwd.clone());
     let cfg = session::new_config(Some(&cwd), true);
     let store = Store::default();
-    let token = if cfg.auth == "chatgpt" || (cfg.auth == "auto" && store.has_login()) {
-        store.access_token(false).await.ok()
-    } else {
-        cfg.api_key_env
-            .as_deref()
-            .and_then(|e| store.resolve_api_key(e))
-    };
+    let (token, _) = cfg
+        .credential(&store, false)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string(), "code": "discovery_failed" }))))?;
     let list = auth::list_models(token.as_deref(), &cfg.api_base)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string(), "code": "discovery_failed" }))))?;
@@ -443,7 +465,7 @@ async fn api_settings(
         .unwrap_or_else(|| hub.default_cwd.clone());
     let s = session::load_settings();
     let fresh = session::new_config(Some(&cwd), true);
-    let mcp_list: Vec<Value> = mcp::servers_from_settings(&s)
+    let mcp_list: Vec<Value> = mcp::servers(&cwd)
         .into_iter()
         .map(|(n, spec)| json!({ "name": n, "target": spec.describe(), "kind": spec.kind() }))
         .collect();
@@ -889,8 +911,11 @@ async fn api_post_mcp(
     Ok(api_settings(State(hub), Query(HashMap::new())).await)
 }
 
-async fn api_mcp_tools(AxumPath(name): AxumPath<String>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let map = mcp::servers();
+async fn api_mcp_tools(
+    State(hub): State<Arc<HubState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let map = mcp::servers(&hub.default_cwd);
     let spec = map
         .get(&name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "No such MCP server" }))))?;

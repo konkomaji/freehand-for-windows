@@ -1,13 +1,28 @@
-# Security Policy
+# Security
 
-## Credential Storage & Isolation
+## What Freehand does not protect you from
 
-- OAuth tokens and API keys are stored under `%FREEHAND_HOME%\auth.json` (default `%USERPROFILE%\.freehand\auth.json`) protected by exclusive Win32 `LockFileEx` locks (`crates/freehand-core/src/win.rs`).
-- Shell commands execute with filtered environment variables (`crates/freehand-core/src/shellenv.rs`) honoring allow/exclude policies so ambient secrets are not exposed unintentionally.
-- Local MCP daemons (`crates/freehand-mcp/src/mcp.rs`) bind strictly to loopback `127.0.0.1` and require a per-process 256-bit constant-time-verified authentication token (`subtle::ConstantTimeEq`).
-- The embedded Web UI server (`crates/freehand-server`) binds to `127.0.0.1`, enforces loopback `Host`/`Origin` checks, and uses bearer/ticket authentication.
-- Project-level instructions (`AGENTS.md`, `CLAUDE.md`), project skills, `.freehand/commands/`, `.freehand/mcp.json`, and lifecycle hooks are disabled by default until you explicitly trust a folder.
+- **There is no sandbox and no approval prompt.** The model's commands run with your Windows permissions.
+- **Commands see your environment variables by default**, including API keys. Filtering exists, but it works only through
+  `shell_environment_policy` in a single session's `config.json`.
+- **Keys are stored in plain text** in `%FREEHAND_HOME%\auth.json`. Freehand does not change the file's permissions.
+- **Session files can contain secrets.** Transcripts, command output and traces are saved under
+  `%FREEHAND_HOME%\sessions`.
+- **`pre_bash` hooks are not a security control.** A hook that fails, hangs or cannot start refuses the command. A
+  hook sees only the command's text, and that text can run a script that does anything.
 
-## Reporting a Vulnerability
+Use a virtual machine or a separate Windows account for code you do not trust.
 
-Please report security issues privately using **GitHub Security Advisories** (`Security` tab -> `Report a vulnerability`) rather than opening a public issue. Include reproduction steps, affected crate/version, and impact.
+## What it does protect
+
+- **Project files that steer the model** (`AGENTS.md`, `CLAUDE.md`, project skills, commands and `.freehand\mcp.json`)
+  are ignored until you trust the folder. Hooks come only from your own `config.json`, so a project cannot add one.
+- **The web server** listens on `127.0.0.1` only, checks the `Host` and `Origin` headers, and requires a token for its
+  API. Static files and icons need no token.
+- **The MCP broker** listens on `127.0.0.1` only and requires a random 192-bit token, compared in constant time.
+
+## Report a vulnerability
+
+Use **Security → Report a vulnerability** on
+[GitHub](https://github.com/konkomaji/freehand-for-windows/security), not a public issue. Include the version, the steps
+and the effect.

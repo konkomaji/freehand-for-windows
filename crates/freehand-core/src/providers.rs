@@ -1,6 +1,6 @@
 //! Model providers (OpenAI Responses HTTP+WS, OpenAI Chat Completions, Anthropic Messages) and transcript converters.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -139,6 +139,8 @@ pub struct NormalizedResponse {
     pub incomplete_details: Option<Value>,
     pub refusal: Option<Value>,
     pub steered_consumed: Vec<String>,
+    /// Usage of the earlier responses of a steered WebSocket chain; each one was billed.
+    pub earlier_usage: Vec<Value>,
     pub transport: &'static str,
 }
 
@@ -810,20 +812,76 @@ pub fn responses_to_anthropic(items: &[Value]) -> Vec<Value> {
     out
 }
 
-/// Incremental SSE parser splitting `\n\n` events out of byte chunks.
+/// The error with its causes: reqwest keeps "connection refused" or a certificate problem in `source()`.
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        let text = s.to_string();
+        if !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        src = s.source();
+    }
+    out
+}
+
+/// A connection that still carries keep-alives gets this many times the silent one's limit, but not forever.
+const KEEPALIVE_GRACE: u32 = 4;
+
+/// The idle limits of one reply stream: `limit` without any byte, `limit * KEEPALIVE_GRACE` without reply data.
+struct StallClock {
+    limit: Duration,
+    last_data: tokio::time::Instant,
+}
+
+impl StallClock {
+    fn new(limit: Duration) -> Self {
+        Self { limit, last_data: tokio::time::Instant::now() }
+    }
+
+    /// Counts `data` as progress unless it is only a keep-alive event.
+    fn saw(&mut self, data: &str) {
+        let compact: String = data.chars().take(60).filter(|c| !c.is_whitespace()).collect();
+        if !compact.starts_with(r#"{"type":"ping""#) && !compact.starts_with(r#"{"type":"keepalive""#) {
+            self.last_data = tokio::time::Instant::now();
+        }
+    }
+
+    fn left(&self) -> Duration {
+        (self.limit * KEEPALIVE_GRACE).saturating_sub(self.last_data.elapsed())
+    }
+
+    async fn next<S, T>(&self, stream: &mut S, what: &str) -> Result<Option<T>, ProviderError>
+    where
+        S: futures_util::Stream<Item = reqwest::Result<T>> + Unpin,
+    {
+        tokio::time::timeout(self.limit.min(self.left()), stream.next())
+            .await
+            .map_err(|_| ProviderError::StreamStalled(format!("{what} stalled")))?
+            .transpose()
+            .map_err(|e| ProviderError::StreamInterrupted(error_chain(&e)))
+    }
+}
+
+/// Incremental SSE parser splitting blank-line separated events out of byte chunks. It buffers bytes, because a
+/// chunk can end inside a multi-byte character.
 #[derive(Default)]
 struct SseBuffer {
-    buf: String,
+    buf: Vec<u8>,
 }
 
 impl SseBuffer {
     fn feed(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
-        self.buf.push_str(&String::from_utf8_lossy(chunk));
+        // A separator can start in the last three bytes of what was already searched.
+        let mut from = self.buf.len().saturating_sub(3);
+        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(idx) = self.buf.find("\n\n").or_else(|| self.buf.find("\r\n\r\n")) {
-            let sep_len = if self.buf[idx..].starts_with("\r\n\r\n") { 4 } else { 2 };
-            let block = self.buf[..idx].to_string();
+        while let Some((idx, sep_len)) = Self::separator(&self.buf, from) {
+            let block = String::from_utf8_lossy(&self.buf[..idx]).into_owned();
             self.buf.drain(..idx + sep_len);
+            from = 0;
             if let Some(ev) = Self::parse_block(&block) {
                 out.push(ev);
             }
@@ -831,12 +889,21 @@ impl SseBuffer {
         out
     }
 
+    fn separator(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+        (from..buf.len()).find_map(|i| {
+            if buf[i..].starts_with(b"\n\n") {
+                Some((i, 2))
+            } else if buf[i..].starts_with(b"\r\n\r\n") {
+                Some((i, 4))
+            } else {
+                None
+            }
+        })
+    }
+
     fn finish(&mut self) -> Option<(Option<String>, String)> {
-        if self.buf.trim().is_empty() {
-            return None;
-        }
         let block = std::mem::take(&mut self.buf);
-        Self::parse_block(&block)
+        Self::parse_block(&String::from_utf8_lossy(&block))
     }
 
     fn parse_block(block: &str) -> Option<(Option<String>, String)> {
@@ -999,7 +1066,15 @@ pub fn build_chat_body(p: &CallParams<'_>, no_stream_options: bool) -> Value {
     for item in p.items {
         let mut cloned = item.clone();
         if let Some(obj) = cloned.as_object_mut() {
-            let role = obj.get("role").and_then(Value::as_str).unwrap_or("");
+            let role = obj.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+            if let Some(parts) = obj.get_mut("content").and_then(Value::as_array_mut) {
+                parts.iter_mut().for_each(repair_chat_part);
+            }
+            if role == "tool" && obj.get("content").is_some_and(Value::is_array) {
+                // Gateways want a string here; the transcript keeps what the model wrote.
+                let text = crate::compaction::text_of_content(obj.get("content"));
+                obj.insert("content".into(), json!(text));
+            }
             if role == "assistant" {
                 if !send_reasoning {
                     obj.remove("reasoning_content");
@@ -1008,9 +1083,20 @@ pub fn build_chat_body(p: &CallParams<'_>, no_stream_options: bool) -> Value {
                 } else if fill_empty
                     && obj.get("tool_calls").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
                     && !obj.contains_key("reasoning_content")
-                    && !obj.contains_key("reasoning")
                 {
-                    obj.insert("reasoning_content".into(), json!(""));
+                    let text = obj.get("reasoning").and_then(Value::as_str).unwrap_or("").to_string();
+                    obj.insert("reasoning_content".into(), json!(text));
+                }
+                let has = |k: &str| {
+                    obj.get(k).is_some_and(|v| match v {
+                        Value::Null => false,
+                        Value::String(s) => !s.is_empty(),
+                        Value::Array(a) => !a.is_empty(),
+                        _ => true,
+                    })
+                };
+                if !["content", "tool_calls", "reasoning_content", "reasoning", "reasoning_details"].iter().any(|k| has(k)) {
+                    continue; // nothing to send (a cut-off reply); most APIs reject it
                 }
                 if obj.get("content").is_none_or(Value::is_null) {
                     obj.insert("content".into(), json!(""));
@@ -1068,6 +1154,51 @@ pub fn build_chat_body(p: &CallParams<'_>, no_stream_options: bool) -> Value {
         }
     }
     body
+}
+
+/// Repairs content parts the model wrote in another API's shape. Only the request changes, not the transcript.
+fn repair_chat_part(part: &mut Value) {
+    let kind = part.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    let fixed = match kind.as_str() {
+        "input_text" | "output_text" if part["text"].is_string() => json!({ "type": "text", "text": part["text"] }),
+        "image_url" if part["image_url"]["url"].as_str().is_some_and(|u| !u.is_empty()) => return,
+        "image_url" | "input_image" | "image" => {
+            let src = &part["source"];
+            let mut detail = part["detail"].clone();
+            let mut raw = if kind != "image" {
+                part["image_url"].clone()
+            } else if src["type"] == "url" {
+                src["url"].clone()
+            } else if let (Some(mime), Some(data)) = (src["media_type"].as_str(), src["data"].as_str()) {
+                json!(format!("data:{mime};base64,{data}"))
+            } else {
+                Value::Null
+            };
+            // Models sometimes paste an entire image block into its own image_url field.
+            while raw.is_object() {
+                if raw["detail"].is_string() {
+                    detail = raw["detail"].clone();
+                }
+                let key = if raw["url"].as_str().is_some_and(|u| !u.is_empty()) { "url" } else { "image_url" };
+                raw = raw[key].clone();
+            }
+            if raw.as_str().is_some_and(|u| !u.is_empty()) {
+                let mut url = json!({ "url": raw });
+                if matches!(detail.as_str(), Some("auto" | "low" | "high")) {
+                    url["detail"] = detail;
+                }
+                json!({ "type": "image_url", "image_url": url })
+            } else {
+                json!({ "type": "text", "text": "[harness] image not sent: missing or invalid image URL or source." })
+            }
+        }
+        _ => return,
+    };
+    let cache = part.get("cache_control").cloned();
+    *part = fixed;
+    if let Some(c) = cache {
+        part["cache_control"] = c;
+    }
 }
 
 /// Applies provider-native reasoning/thinking fields matching official `providers.py::_chat_effort`.
@@ -1217,7 +1348,12 @@ fn apply_chat_effort(body: &mut Value, effort: &str, host: &str, slug: &str) {
 pub fn build_anthropic_body(p: &CallParams<'_>) -> Value {
     let mut messages = Vec::new();
     for item in p.items {
-        if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+        // The model may write a message's content as a plain string, which the API accepts as one text block.
+        let as_block = item
+            .get("content")
+            .and_then(Value::as_str)
+            .map(|s| vec![json!({ "type": "text", "text": s })]);
+        if let Some(blocks) = as_block.as_ref().or_else(|| item.get("content").and_then(Value::as_array)) {
             let kept: Vec<Value> = blocks
                 .iter()
                 .filter(|b| match b.get("type").and_then(Value::as_str) {
@@ -1299,15 +1435,52 @@ pub async fn send_model_call(p: &CallParams<'_>) -> Result<NormalizedResponse, P
         return Err(ProviderError::Cancelled);
     }
     let timeout = Duration::from_millis(p.stream_idle_timeout_ms.max(1000));
-    let client = auth::shared_http_client().map_err(|e| ProviderError::Network(e.to_string()))?;
+    let client = auth::shared_http_client().map_err(|e| config_error(&e.to_string()))?;
+    let call = async {
+        match p.kind {
+            ProviderKind::Responses => send_responses(&client, p, timeout).await,
+            ProviderKind::Chat => send_chat(&client, p, timeout).await,
+            ProviderKind::Anthropic => send_anthropic(&client, p, timeout).await,
+            ProviderKind::Copilot => Err(config_error("GitHub Copilot is not available in this port of Freehand")),
+        }
+    };
+    // Dropping the call closes its connection, so a cancel also works while the service sends nothing.
+    tokio::select! {
+        res = call => res,
+        _ = cancelled(&p.cancel) => Err(ProviderError::Cancelled),
+    }
+}
 
+fn send_error(e: reqwest::Error) -> ProviderError {
+    let text = error_chain(&e);
+    if e.is_builder() {
+        config_error(&format!("{text}; check api_base"))
+    } else {
+        ProviderError::Network(text)
+    }
+}
+
+/// A problem on this machine that a retry cannot fix.
+fn config_error(message: &str) -> ProviderError {
+    ProviderError::HttpStatus {
+        status: 400,
+        body: json!({ "error": { "message": message } }).to_string(),
+        retry_after: None,
+    }
+}
+
+async fn cancelled(flag: &AtomicBool) {
+    while !flag.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The request body a call sends, and the field that holds the conversation. For the call trace.
+pub fn request_body(p: &CallParams<'_>) -> (Value, &'static str) {
     match p.kind {
-        ProviderKind::Responses => send_responses(&client, p, timeout).await,
-        ProviderKind::Chat => send_chat(&client, p, timeout).await,
-        ProviderKind::Anthropic => send_anthropic(&client, p, timeout).await,
-        ProviderKind::Copilot => Err(ProviderError::Network(
-            "Copilot provider requires Python copilot SDK bridge".into(),
-        )),
+        ProviderKind::Responses => (build_responses_body(p), "input"),
+        ProviderKind::Anthropic => (build_anthropic_body(p), "messages"),
+        ProviderKind::Chat | ProviderKind::Copilot => (build_chat_body(p, false), "messages"),
     }
 }
 
@@ -1411,7 +1584,7 @@ async fn send_responses(
     let resp = tokio::time::timeout(idle_timeout, req.send())
         .await
         .map_err(|_| ProviderError::StreamStalled("HTTP response headers timed out".into()))?
-        .map_err(|e| ProviderError::Network(e.to_string()))?;
+        .map_err(send_error)?;
     let status = resp.status();
     let retry_after = parse_retry_after(resp.headers());
     if !status.is_success() {
@@ -1434,15 +1607,10 @@ async fn send_responses(
         let mut sse = SseBuffer::default();
         let mut stream = resp.bytes_stream();
         let mut items: Vec<(usize, Value)> = Vec::new();
-        while let Some(next) = tokio::time::timeout(idle_timeout, stream.next())
-            .await
-            .map_err(|_| ProviderError::StreamStalled("response stream idle timeout".into()))?
-        {
-            if p.cancel.load(Ordering::SeqCst) {
-                return Err(ProviderError::Cancelled);
-            }
-            let chunk = next.map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
+        let mut clock = StallClock::new(idle_timeout);
+        while let Some(chunk) = clock.next(&mut stream, "the response stream").await? {
             for (_ev, data) in sse.feed(&chunk) {
+                clock.saw(&data);
                 if data.trim() == "[DONE]" {
                     break;
                 }
@@ -1471,7 +1639,7 @@ async fn send_responses(
         let val: Value = resp
             .json()
             .await
-            .map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
+            .map_err(|e| ProviderError::StreamInterrupted(error_chain(&e)))?;
         if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
             return Err(ProviderError::StreamFailure {
                 code: err.get("code").and_then(Value::as_str).map(ToOwned::to_owned),
@@ -1492,6 +1660,7 @@ async fn send_responses(
             incomplete_details: val.get("incomplete_details").filter(|v| !v.is_null()).cloned(),
             refusal: val.get("refusal").filter(|v| !v.is_null()).cloned(),
             steered_consumed: Vec::new(),
+            earlier_usage: Vec::new(),
             transport: if ws_fell_back { "http-fallback" } else { "http" },
         })
     }
@@ -1552,6 +1721,7 @@ fn handle_responses_event(
                 incomplete_details: resp.get("incomplete_details").filter(|v| !v.is_null()).cloned(),
                 refusal: resp.get("refusal").filter(|v| !v.is_null()).cloned(),
                 steered_consumed: Vec::new(),
+            earlier_usage: Vec::new(),
                 transport: "http",
             }))
         }
@@ -1591,7 +1761,7 @@ async fn send_responses_ws(
     };
     let mut req = ws_url
         .into_client_request()
-        .map_err(|e| ProviderError::Network(e.to_string()))?;
+        .map_err(|e| ProviderError::Network(error_chain(&e)))?;
     req.headers_mut().insert(
         HeaderName::from_static("user-agent"),
         HeaderValue::from_static(auth::USER_AGENT),
@@ -1610,8 +1780,9 @@ async fn send_responses_ws(
         }
     }
 
-    let (ws_stream, _) = tokio_tungstenite::connect_async(req)
+    let (ws_stream, _) = tokio::time::timeout(Duration::from_secs(30), tokio_tungstenite::connect_async(req))
         .await
+        .map_err(|_| ProviderError::Network("the WebSocket connection timed out".into()))?
         .map_err(|e| match e {
             tokio_tungstenite::tungstenite::Error::Http(resp) => {
                 let status = resp.status().as_u16();
@@ -1622,7 +1793,7 @@ async fn send_responses_ws(
                     .unwrap_or_default();
                 ProviderError::HttpStatus { status, body, retry_after }
             }
-            other => ProviderError::Network(other.to_string()),
+            other => ProviderError::Network(error_chain(&other)),
         })?;
     let (mut write, mut read) = ws_stream.split();
 
@@ -1635,34 +1806,34 @@ async fn send_responses_ws(
     write
         .send(WsMessage::Text(create.to_string().into()))
         .await
-        .map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
+        .map_err(|e| ProviderError::StreamInterrupted(error_chain(&e)))?;
 
     let mut current_id: Option<String> = None;
     let mut output_all: Vec<Value> = Vec::new();
     let mut items: Vec<(usize, Value)> = Vec::new();
     let mut consumed: Vec<String> = Vec::new();
+    // Steered messages: sent and not yet answered, then accepted and waiting for the response that carries them.
+    let mut pending: VecDeque<String> = VecDeque::new();
     let mut accepted: Vec<String> = Vec::new();
+    let mut last: Option<NormalizedResponse> = None;
+    let mut earlier_usage: Vec<Value> = Vec::new();
+    let mut streaming = true;
     let mut last_frame = tokio::time::Instant::now();
     let mut last_ping = tokio::time::Instant::now();
+    let mut clock = StallClock::new(idle_timeout);
 
-    loop {
-        if p.cancel.load(Ordering::SeqCst) {
-            return Err(ProviderError::Cancelled);
-        }
-        // Check if user queued mid-turn steering text to send over WS
+    let failed = loop {
         if let (Some(rx), Some(resp_id)) = (&p.steer_rx, &current_id) {
-            let drained: Vec<String> = {
-                let mut guard = rx.lock().unwrap();
-                guard.drain(..).collect()
-            };
+            let drained: Vec<String> = rx.lock().unwrap().drain(..).collect();
             for msg in drained {
                 let steer = json!({
                     "type": "response.steer",
                     "previous_response_id": resp_id,
                     "input": msg
                 });
+                // Not sent: the message still waits in the inbox for the next call.
                 if write.send(WsMessage::Text(steer.to_string().into())).await.is_ok() {
-                    accepted.push(msg);
+                    pending.push_back(msg);
                 }
             }
         }
@@ -1671,10 +1842,10 @@ async fn send_responses_ws(
             res = read.next() => Some(res),
             _ = tokio::time::sleep(Duration::from_millis(50)) => None,
         };
+        if clock.left().is_zero() || (maybe_frame.is_none() && last_frame.elapsed() >= idle_timeout) {
+            break ProviderError::StreamStalled("WebSocket stream stalled".into());
+        }
         let Some(next) = maybe_frame else {
-            if last_frame.elapsed() >= idle_timeout {
-                return Err(ProviderError::StreamStalled("WebSocket stream stalled".into()));
-            }
             if last_ping.elapsed() >= Duration::from_secs(25) {
                 last_ping = tokio::time::Instant::now();
                 let _ = write.send(WsMessage::Ping(Vec::new().into())).await;
@@ -1682,48 +1853,77 @@ async fn send_responses_ws(
             continue;
         };
         last_frame = tokio::time::Instant::now();
-        let Some(frame) = next else {
-            return Err(ProviderError::StreamInterrupted("WebSocket closed early".into()));
-        };
-        let frame = frame.map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
-        let text = match frame {
-            WsMessage::Text(t) => t,
-            WsMessage::Ping(d) => {
+        let text = match next {
+            None => break ProviderError::StreamInterrupted("WebSocket closed early".into()),
+            Some(Err(e)) => break ProviderError::StreamInterrupted(error_chain(&e)),
+            Some(Ok(WsMessage::Text(t))) => t,
+            Some(Ok(WsMessage::Ping(d))) => {
                 let _ = write.send(WsMessage::Pong(d)).await;
                 continue;
             }
-            WsMessage::Close(_) => {
-                return Err(ProviderError::StreamInterrupted("WebSocket closed by server".into()))
+            Some(Ok(WsMessage::Close(_))) => {
+                break ProviderError::StreamInterrupted("WebSocket closed by server".into())
             }
-            _ => continue,
+            Some(Ok(_)) => continue,
         };
+        clock.saw(&text);
         let Ok(d) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        if d.get("type").and_then(Value::as_str) == Some("response.created") {
-            if current_id.is_some() {
-                for txt in accepted.drain(..) {
-                    output_all.push(user_item(ProviderKind::Responses, &txt, &[]));
-                    consumed.push(txt);
-                }
+        let kind = d.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "response.steer.accepted" => accepted.extend(pending.pop_front()),
+            "response.steer.failed" => {
+                pending.pop_front();
             }
-            current_id = d
-                .get("response")
-                .and_then(|r| r.get("id"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            "response.created" => {
+                if current_id.is_some() {
+                    // A continuation: it carries what was steered in.
+                    for txt in accepted.drain(..) {
+                        output_all.push(user_item(ProviderKind::Responses, &txt, &[]));
+                        consumed.push(txt);
+                    }
+                }
+                current_id = d
+                    .get("response")
+                    .and_then(|r| r.get("id"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                items.clear();
+                streaming = true;
+            }
+            _ => {}
         }
-        if let Some(mut resp) = handle_responses_event(&text, &mut items, p.on_stream.as_ref())? {
-            if !output_all.is_empty() {
-                if let Some(arr) = resp.output.as_array() {
-                    output_all.extend(arr.iter().cloned());
-                }
-                resp.output = Value::Array(output_all);
+        let mut ended = false;
+        if let Some(resp) = handle_responses_event(&text, &mut items, p.on_stream.as_ref())? {
+            output_all.extend(resp.output.as_array().into_iter().flatten().cloned());
+            if let Some(prev) = last.replace(resp) {
+                earlier_usage.push(prev.usage);
             }
+            streaming = false;
+            ended = true;
+        }
+        if !streaming && (ended || kind.starts_with("response.steer.")) {
+            let calls = last
+                .as_ref()
+                .and_then(|r| r.output.as_array())
+                .is_some_and(|a| a.iter().any(|it| it["type"] == "function_call"));
+            if calls || (pending.is_empty() && accepted.is_empty()) {
+                break ProviderError::StreamInterrupted(String::new()); // complete; what is left waits in the inbox
+            }
+            // Otherwise a steered message is still to be answered, or its continuation is still to come.
+        }
+    };
+    // A finished reply counts even if the connection failed while a steered message was waiting.
+    match last.filter(|_| !streaming) {
+        Some(mut resp) => {
+            resp.output = Value::Array(output_all);
             resp.steered_consumed = consumed;
+            resp.earlier_usage = earlier_usage;
             resp.transport = "websocket";
-            return Ok(resp);
+            Ok(resp)
         }
+        None => Err(failed),
     }
 }
 
@@ -1751,7 +1951,7 @@ async fn send_chat(
     let mut resp = tokio::time::timeout(idle_timeout, req.send())
         .await
         .map_err(|_| ProviderError::StreamStalled("HTTP response headers timed out".into()))?
-        .map_err(|e| ProviderError::Network(e.to_string()))?;
+        .map_err(send_error)?;
     if resp.status().as_u16() == 400 {
         let err_body = resp.text().await.unwrap_or_default();
         if err_body.contains("stream_options") {
@@ -1766,7 +1966,7 @@ async fn send_chat(
             resp = tokio::time::timeout(idle_timeout, retry_req.send())
                 .await
                 .map_err(|_| ProviderError::StreamStalled("HTTP response headers timed out".into()))?
-                .map_err(|e| ProviderError::Network(e.to_string()))?;
+                .map_err(send_error)?;
         } else {
             return Err(ProviderError::HttpStatus {
                 status: 400,
@@ -1804,15 +2004,16 @@ async fn send_chat(
         let mut started_reasoning = false;
         let mut seen_done = false;
 
-        while let Some(next) = tokio::time::timeout(idle_timeout, stream.next())
-            .await
-            .map_err(|_| ProviderError::StreamStalled("chat stream stalled".into()))?
-        {
-            if p.cancel.load(Ordering::SeqCst) {
-                return Err(ProviderError::Cancelled);
-            }
-            let chunk = next.map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
-            for (_, data) in sse.feed(&chunk) {
+        let mut clock = StallClock::new(idle_timeout);
+        loop {
+            let chunk = clock.next(&mut stream, "the chat stream").await?;
+            let ended = chunk.is_none();
+            let events = match chunk {
+                Some(bytes) => sse.feed(&bytes),
+                None => sse.finish().into_iter().collect(), // the last event may lack its blank line
+            };
+            for (_, data) in events {
+                clock.saw(&data);
                 if data.trim() == "[DONE]" {
                     seen_done = true;
                     break;
@@ -1881,9 +2082,14 @@ async fn send_chat(
                     }
                 }
             }
-            if seen_done {
+            if seen_done || ended {
                 break;
             }
+        }
+        if !seen_done && finish_reason.is_none() {
+            return Err(ProviderError::StreamInterrupted(
+                "the chat stream ended before the reply was finished".into(),
+            ));
         }
 
         let mut out = json!({ "role": "assistant", "content": content });
@@ -1910,6 +2116,7 @@ async fn send_chat(
             refusal: (finish_reason.as_deref() == Some("content_filter")).then(|| json!({"type": "refusal", "category": "content_filter"})),
             stop_reason: finish_reason,
             steered_consumed: Vec::new(),
+            earlier_usage: Vec::new(),
             transport: "http",
         });
     }
@@ -1917,7 +2124,7 @@ async fn send_chat(
     let val: Value = resp
         .json()
         .await
-        .map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
+        .map_err(|e| ProviderError::StreamInterrupted(error_chain(&e)))?;
     if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
         return Err(ProviderError::StreamFailure {
             code: err.get("code").and_then(Value::as_str).map(ToOwned::to_owned),
@@ -1937,6 +2144,7 @@ async fn send_chat(
         refusal: (finish.as_deref() == Some("content_filter")).then(|| json!({"type": "refusal", "category": "content_filter"})),
         stop_reason: finish,
         steered_consumed: Vec::new(),
+            earlier_usage: Vec::new(),
         transport: "http",
     })
 }
@@ -2002,6 +2210,59 @@ fn anthropic_endpoint(
     Ok((url, false))
 }
 
+fn anthropic_request(
+    client: &reqwest::Client,
+    url: &str,
+    api_base: &str,
+    tok: &str,
+    is_vertex: bool,
+) -> reqwest::RequestBuilder {
+    let req = client
+        .post(url)
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "prompt-caching-2024-07-31");
+    let low_base = api_base.to_ascii_lowercase();
+    if is_vertex || low_base.contains("amazonaws.com") {
+        req.bearer_auth(tok)
+    } else if low_base.contains(".services.ai.azure.com") {
+        req.header("x-api-key", tok).header("api-key", tok)
+    } else {
+        req.header("x-api-key", tok)
+    }
+}
+
+/// Sends `wire`, an Anthropic request that was already answered, again with no output, so that its prompt cache does
+/// not expire. Returns the usage, or the HTTP status of a refusal (0 when there was no answer).
+pub async fn refresh_cache(
+    wire: &Value,
+    api_base: &str,
+    model: &str,
+    accounts: Option<&Value>,
+    auth_mode: &str,
+    tok: &str,
+) -> Result<Value, u16> {
+    let mut body = wire.clone();
+    body["max_tokens"] = json!(0);
+    body["stream"] = json!(false);
+    let (url, is_vertex) =
+        anthropic_endpoint(api_base, model, accounts, auth_mode, false, &mut body).map_err(|_| 400u16)?;
+    let client = auth::shared_http_client().map_err(|_| 0u16)?;
+    let req = anthropic_request(&client, &url, api_base, tok, is_vertex).json(&body);
+    let resp = req.timeout(Duration::from_secs(30)).send().await.map_err(|_| 0u16)?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(status.as_u16());
+    }
+    let val: Value = resp.json().await.map_err(|_| 0u16)?;
+    let n = |k: &str| val["usage"][k].as_u64().unwrap_or(0);
+    let (read, write) = (n("cache_read_input_tokens"), n("cache_creation_input_tokens"));
+    Ok(json!({
+        "input_tokens": n("input_tokens") + read + write,
+        "input_tokens_details": { "cached_tokens": read, "cache_write_tokens": write },
+        "output_tokens": n("output_tokens")
+    }))
+}
+
 async fn send_anthropic(
     client: &reqwest::Client,
     p: &CallParams<'_>,
@@ -2017,22 +2278,11 @@ async fn send_anthropic(
     let mut body = build_anthropic_body(p);
     let (url, is_vertex) =
         anthropic_endpoint(p.api_base, p.model, p.accounts, p.auth_mode, p.stream, &mut body)?;
-    let mut req = client
-        .post(&url)
-        .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "prompt-caching-2024-07-31");
-    let low_base = p.api_base.to_ascii_lowercase();
-    if is_vertex || low_base.contains("amazonaws.com") {
-        req = req.bearer_auth(tok);
-    } else if low_base.contains(".services.ai.azure.com") {
-        req = req.header("x-api-key", tok).header("api-key", tok);
-    } else {
-        req = req.header("x-api-key", tok);
-    }
+    let req = anthropic_request(client, &url, p.api_base, tok, is_vertex);
     let resp = tokio::time::timeout(idle_timeout, req.json(&body).send())
         .await
         .map_err(|_| ProviderError::StreamStalled("HTTP response headers timed out".into()))?
-        .map_err(|e| ProviderError::Network(e.to_string()))?;
+        .map_err(send_error)?;
     let status = resp.status();
     let retry_after = parse_retry_after(resp.headers());
     if !status.is_success() {
@@ -2063,15 +2313,10 @@ async fn send_anthropic(
         let mut cache_write = 0u64;
         let mut output_tokens = 0u64;
 
-        while let Some(next) = tokio::time::timeout(idle_timeout, stream.next())
-            .await
-            .map_err(|_| ProviderError::StreamStalled("Anthropic stream stalled".into()))?
-        {
-            if p.cancel.load(Ordering::SeqCst) {
-                return Err(ProviderError::Cancelled);
-            }
-            let chunk = next.map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
+        let mut clock = StallClock::new(idle_timeout);
+        while let Some(chunk) = clock.next(&mut stream, "the Anthropic stream").await? {
             for (ev, data) in sse.feed(&chunk) {
+                clock.saw(&data);
                 let Ok(d) = serde_json::from_str::<Value>(&data) else {
                     continue;
                 };
@@ -2180,6 +2425,7 @@ async fn send_anthropic(
                             refusal: (stop_reason.as_deref() == Some("refusal")).then(|| json!({"type": "refusal"})),
                             stop_reason,
                             steered_consumed: Vec::new(),
+            earlier_usage: Vec::new(),
                             transport: "http",
                         });
                     }
@@ -2195,7 +2441,7 @@ async fn send_anthropic(
     let val: Value = resp
         .json()
         .await
-        .map_err(|e| ProviderError::StreamInterrupted(e.to_string()))?;
+        .map_err(|e| ProviderError::StreamInterrupted(error_chain(&e)))?;
     let u = &val["usage"];
     let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cr = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -2219,18 +2465,81 @@ async fn send_anthropic(
         refusal: (sr.as_deref() == Some("refusal")).then(|| json!({"type": "refusal"})),
         stop_reason: sr,
         steered_consumed: Vec::new(),
+            earlier_usage: Vec::new(),
         transport: "http",
     })
 }
 
 fn parse_retry_after(headers: &HeaderMap) -> Option<f64> {
-    let raw = headers.get("retry-after")?.to_str().ok()?;
-    raw.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    let secs = raw.parse::<f64>().ok().or_else(|| {
+        let at = chrono::DateTime::parse_from_rfc2822(raw).ok()?;
+        Some(at.timestamp() as f64 - auth::now_epoch())
+    })?;
+    secs.is_finite().then(|| secs.max(0.0))
+}
+
+/// `retry_after_ms` in an error sent inside a stream, in seconds.
+pub fn body_retry_after(body: &str) -> Option<f64> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let err = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
+    let ms = err.get("retry_after_ms")?;
+    let ms = ms.as_f64().or_else(|| ms.as_str()?.parse().ok())?;
+    Some((ms / 1000.0).max(0.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_keeps_characters_and_events_split_across_chunks() {
+        let text = "data: {\"t\":\"é✓\"}\r\n\r\ndata: b\n\n: ping\n\n";
+        for size in 1..6 {
+            let mut sse = SseBuffer::default();
+            let got: Vec<String> =
+                text.as_bytes().chunks(size).flat_map(|c| sse.feed(c)).map(|(_, data)| data).collect();
+            assert_eq!(got, ["{\"t\":\"é✓\"}", "b"], "chunks of {size}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keep_alives_do_not_hold_a_dead_stream_open() {
+        let mut clock = StallClock::new(Duration::from_secs(10));
+        let pings = futures_util::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Some((Ok::<_, reqwest::Error>(()), ()))
+        });
+        let mut pings = Box::pin(pings);
+        let t0 = tokio::time::Instant::now();
+        while clock.next(&mut pings, "the stream").await.is_ok() {
+            clock.saw(r#"{"type": "ping"}"#);
+        }
+        assert_eq!(t0.elapsed().as_secs(), 40);
+    }
+
+    #[test]
+    fn chat_parts_from_other_apis_are_repaired() {
+        let mut part = json!({ "type": "input_image", "image_url": "data:image/png;base64,AA" });
+        repair_chat_part(&mut part);
+        assert_eq!(part, json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,AA" } }));
+        let mut nested = json!({ "type": "image_url", "image_url": { "type": "image_url", "image_url": { "url": "u" } } });
+        repair_chat_part(&mut nested);
+        assert_eq!(nested["image_url"]["url"], "u");
+        let mut broken = json!({ "type": "image", "source": {} });
+        repair_chat_part(&mut broken);
+        assert_eq!(broken["type"], "text");
+    }
+
+    #[test]
+    fn retry_after_reads_dates_and_stream_errors() {
+        let mut h = HeaderMap::new();
+        let at = chrono::Utc::now() + chrono::Duration::seconds(30);
+        h.insert("retry-after", at.to_rfc2822().parse().unwrap());
+        let s = parse_retry_after(&h).unwrap();
+        assert!((25.0..=31.0).contains(&s), "{s}");
+        assert_eq!(body_retry_after(r#"{"error":{"retry_after_ms":1500}}"#), Some(1.5));
+    }
 
     #[test]
     fn image_mime_sniffs_real_magic_headers() {

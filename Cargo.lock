@@ -569,6 +569,7 @@ dependencies = [
  "freehand-session",
  "hex",
  "rand",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",
