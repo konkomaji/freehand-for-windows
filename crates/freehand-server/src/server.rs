@@ -404,13 +404,10 @@ async fn api_models(
         .unwrap_or_else(|| hub.default_cwd.clone());
     let cfg = session::new_config(Some(&cwd), true);
     let store = Store::default();
-    let token = if cfg.auth == "chatgpt" || (cfg.auth == "auto" && store.has_login()) {
-        store.access_token(false).await.ok()
-    } else {
-        cfg.api_key_env
-            .as_deref()
-            .and_then(|e| store.resolve_api_key(e))
-    };
+    let (token, _) = cfg
+        .credential(&store, false)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string(), "code": "discovery_failed" }))))?;
     let list = auth::list_models(token.as_deref(), &cfg.api_base)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, Json(json!({ "error": e.to_string(), "code": "discovery_failed" }))))?;
@@ -443,7 +440,7 @@ async fn api_settings(
         .unwrap_or_else(|| hub.default_cwd.clone());
     let s = session::load_settings();
     let fresh = session::new_config(Some(&cwd), true);
-    let mcp_list: Vec<Value> = mcp::servers_from_settings(&s)
+    let mcp_list: Vec<Value> = mcp::servers(&cwd)
         .into_iter()
         .map(|(n, spec)| json!({ "name": n, "target": spec.describe(), "kind": spec.kind() }))
         .collect();
@@ -889,8 +886,11 @@ async fn api_post_mcp(
     Ok(api_settings(State(hub), Query(HashMap::new())).await)
 }
 
-async fn api_mcp_tools(AxumPath(name): AxumPath<String>) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let map = mcp::servers();
+async fn api_mcp_tools(
+    State(hub): State<Arc<HubState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let map = mcp::servers(&hub.default_cwd);
     let spec = map
         .get(&name)
         .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "No such MCP server" }))))?;

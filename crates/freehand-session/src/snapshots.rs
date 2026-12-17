@@ -91,6 +91,18 @@ pub struct Snapshots {
     excludes_synced_at: Mutex<Option<Instant>>,
 }
 
+/// The gitignore pattern for exactly this path: anchored, with the characters that mean something escaped.
+fn exclude_pattern(rel: &Path) -> String {
+    let mut out = String::from("/");
+    for c in rel.to_string_lossy().replace('\\', "/").chars() {
+        if matches!(c, '[' | ']' | '*' | '?' | ' ') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl Snapshots {
     pub fn new(session_dir: &Path, workdir: &Path) -> Self {
         let own = session_dir.join("snapshots.git");
@@ -230,8 +242,7 @@ impl Snapshots {
                     // Nested git repos / submodules are left out rather than failing tree indexing
                     if p != self.workdir && p.join(".git").exists() {
                         if let Ok(rel) = p.strip_prefix(&self.workdir) {
-                            let s = rel.to_string_lossy().replace('\\', "/");
-                            lines.push(format!("{s}/"));
+                            lines.push(format!("{}/", exclude_pattern(rel)));
                         }
                         continue;
                     }
@@ -240,7 +251,7 @@ impl Snapshots {
                     if let Ok(meta) = entry.metadata() {
                         if meta.len() > MAX_FILE_BYTES {
                             if let Ok(rel) = p.strip_prefix(&self.workdir) {
-                                lines.push(rel.to_string_lossy().replace('\\', "/"));
+                                lines.push(exclude_pattern(rel));
                             }
                         }
                     }
@@ -511,6 +522,8 @@ impl Snapshots {
 
         // Case-insensitive NTFS safety: apply target tree via git checkout-index -f --all & clean additions
         self.run_git(&["read-tree", target_commit], false)?;
+        // With the index knowing what is on disk, only files that differ are written; the others keep their times.
+        let _ = self.run_git(&["update-index", "-q", "--refresh"], true);
         self.run_git(&["checkout-index", "-a", "-f"], true)?;
         let changed: Vec<(String, String)> = plan.iter().map(|p| (p.status.clone(), p.path.clone())).collect();
         for (st, rel) in &changed {
@@ -592,6 +605,29 @@ mod tests {
         let undone = snaps.undo(false).unwrap().unwrap();
         assert!(!undone.1.is_empty());
         assert_eq!(fs::read_to_string(&target).unwrap(), "v1\n");
+    }
+
+    #[test]
+    fn a_large_file_hides_only_itself_and_undo_leaves_other_files_alone() {
+        let sess = tempdir().unwrap();
+        let work = tempdir().unwrap();
+        let at = |p: &str| work.path().join(p);
+        fs::create_dir_all(at("sub")).unwrap();
+        fs::write(at("data[1].bin"), vec![b'x'; MAX_FILE_BYTES as usize + 1]).unwrap();
+        fs::write(at("sub/data[1].bin"), "small").unwrap();
+        fs::write(at("data1.bin"), "v1").unwrap();
+        fs::write(at("same.txt"), "same").unwrap();
+
+        let snaps = Snapshots::new(sess.path(), work.path());
+        snaps.checkpoint("before").unwrap();
+        let before = fs::metadata(at("same.txt")).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(at("sub/data[1].bin"), "changed").unwrap();
+        fs::write(at("data1.bin"), "v2").unwrap();
+        snaps.undo(true).unwrap().unwrap();
+        assert_eq!(fs::read_to_string(at("sub/data[1].bin")).unwrap(), "small");
+        assert_eq!(fs::read_to_string(at("data1.bin")).unwrap(), "v1");
+        assert_eq!(fs::metadata(at("same.txt")).unwrap().modified().unwrap(), before);
     }
 
     #[test]

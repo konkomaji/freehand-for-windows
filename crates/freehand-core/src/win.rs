@@ -29,6 +29,12 @@ use windows_sys::Win32::System::JobObjects::{
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtResumeProcess(process: HANDLE) -> i32;
+}
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -227,7 +233,7 @@ impl Drop for FileLock {
     }
 }
 
-/// Windows Job Object RAII wrapper configured with `KILL_ON_JOB_CLOSE`.
+/// Windows Job Object RAII wrapper that kills its processes when dropped, unless `release` was called.
 pub struct JobGuard {
     handle: HANDLE,
 }
@@ -266,6 +272,19 @@ impl JobGuard {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Lifts the kill-on-close limit: processes still in the job outlive this guard.
+    pub fn release(&self) {
+        let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        unsafe {
+            SetInformationJobObject(
+                self.handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
     }
 
     pub fn terminate(&self, exit_code: u32) {
@@ -426,13 +445,25 @@ pub fn run_command_in_job(
         .stderr(Stdio::from(stderr_file))
         .env_clear()
         .envs(env)
-        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        // Suspended until it is in the job, so that nothing it starts can escape a timeout or a cancel.
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
 
     let t0 = Instant::now();
     let job = JobGuard::new()?;
     let mut child = cmd.spawn()?;
-    // Best effort: if the child exits before AssignProcessToJobObject runs, waiting reaps it cleanly.
-    let _ = job.assign(&child);
+    let in_job = job.assign(&child).is_ok();
+    if unsafe { NtResumeProcess(child.as_raw_handle() as HANDLE) } < 0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::Error::other("the command could not be started (resume failed)"));
+    }
+    let stop = |child: &mut Child| {
+        job.terminate(1);
+        if !in_job {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    };
 
     let deadline = Instant::now() + Duration::from_secs(timeout_s.max(1));
     let mut killed_by_timeout = false;
@@ -442,8 +473,7 @@ pub fn run_command_in_job(
     loop {
         if cancel.load(Ordering::SeqCst) {
             cancelled = true;
-            job.terminate(1);
-            let _ = child.wait();
+            stop(&mut child);
             exit_code = -1;
             break;
         }
@@ -453,8 +483,7 @@ pub fn run_command_in_job(
         }
         if Instant::now() >= deadline {
             killed_by_timeout = true;
-            job.terminate(1);
-            let _ = child.wait();
+            stop(&mut child);
             exit_code = -1;
             break;
         }
@@ -462,6 +491,9 @@ pub fn run_command_in_job(
     }
 
     let duration_s = t0.elapsed().as_secs_f64();
+    if !killed_by_timeout && !cancelled {
+        job.release(); // a server the command left in the background keeps running, as it does upstream
+    }
     drop(job);
     if let Some(p) = temp_cmd {
         let _ = fs::remove_file(p);
@@ -576,6 +608,35 @@ mod tests {
         assert_eq!(ok.exit_code, 0);
         assert!(!ok.killed_by_timeout);
         assert!(ok.truncated_output.contains("win_native_ok"));
+    }
+
+    /// Starts a child that outlives its parent shell and writes `late.txt` about two seconds later.
+    fn run_detached(dir: &Path, tail: &str, timeout_s: u64) -> CommandOutcome {
+        let shell = ResolvedShell { executable: PathBuf::from("cmd.exe"), is_bash: false };
+        let env: HashMap<String, String> = std::env::vars().collect();
+        fs::write(dir.join("late.cmd"), "@ping -n 3 127.0.0.1 >nul\r\n@echo late>late.txt\r\n").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let script = format!("start /b cmd /c .\\late.cmd >nul 2>&1{tail}");
+        run_command_in_job(&shell, &script, dir, &env, timeout_s, 40_000, &dir.join("out.txt"), &cancel).unwrap()
+    }
+
+    #[test]
+    fn background_child_survives_a_normal_exit_but_not_a_timeout() {
+        let kept = tempdir().unwrap();
+        let ok = run_detached(kept.path(), "", 20);
+        assert!(!ok.killed_by_timeout);
+        let late = kept.path().join("late.txt");
+        let end = Instant::now() + Duration::from_secs(15);
+        while !late.is_file() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(late.is_file(), "the background child was killed when its shell exited");
+
+        let killed = tempdir().unwrap();
+        let out = run_detached(killed.path(), " & ping -n 20 127.0.0.1 >nul", 1);
+        assert!(out.killed_by_timeout);
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!killed.path().join("late.txt").exists(), "a timeout must stop the whole process tree");
     }
 
     #[test]

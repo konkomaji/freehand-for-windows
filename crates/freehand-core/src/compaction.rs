@@ -52,7 +52,7 @@ impl Default for CompactionBudget {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompactionConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -63,6 +63,18 @@ pub struct CompactionConfig {
     pub keep_recent_tokens: u64,
     #[serde(default)]
     pub model_overrides: HashMap<String, CompactionBudget>,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_tokens: None,
+            reserve_tokens: default_reserve(),
+            keep_recent_tokens: default_keep_recent(),
+            model_overrides: HashMap::new(),
+        }
+    }
 }
 
 impl CompactionConfig {

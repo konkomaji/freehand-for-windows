@@ -182,12 +182,18 @@ pub fn compute_stats_with_external(days: u64, include_external: bool) -> StatsSu
                     }
                     let Ok(file) = File::open(&f) else { continue };
                     let mut model = String::from("claude");
+                    let mut seen = std::collections::HashSet::new();
                     let (mut calls, mut inp, mut cached, mut out_t) = (0u64, 0u64, 0u64, 0u64);
                     for line in BufReader::new(file).lines().map_while(Result::ok) {
                         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                         if v.get("type").and_then(Value::as_str) == Some("assistant") {
                             if let Some(m) = v.pointer("/message/model").and_then(Value::as_str) {
                                 model = m.to_string();
+                            }
+                            // One reply is written as several lines, each with the usage of the whole reply.
+                            let key = (v.pointer("/message/id").cloned(), v.get("requestId").cloned());
+                            if !seen.insert(key) {
+                                continue;
                             }
                             if let Some(u) = v.pointer("/message/usage") {
                                 calls += 1;

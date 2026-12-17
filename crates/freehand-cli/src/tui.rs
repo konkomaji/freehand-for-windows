@@ -2440,7 +2440,7 @@ async fn handle_slash_command(
             }
         }
         "/mcp" => {
-            let srvs = mcp::servers();
+            let srvs = mcp::servers(cwd);
             if srvs.is_empty() {
                 blocks.push(LogBlock::Note { text: "No MCP servers configured. Use `freehand mcp add ...`.".into(), warn: false });
             } else {
