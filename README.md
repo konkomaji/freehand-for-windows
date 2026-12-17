@@ -29,9 +29,9 @@ itself, and a meter for context and cost. The model decides the rest.
 This project is a Rust port of [microsoft/FreeHand](https://github.com/microsoft/FreeHand) v0.1.5 for Windows. It is one
 program, `freehand.exe`, and needs no Python, Node.js or WSL.
 
-> **Status: early.** The terminal interface and `freehand -p` work. The web interface does not work yet, and MCP, ACP
-> and background jobs have important gaps. Read [Known problems](docs/upstream-comparison.md#known-problems) before
-> you rely on them.
+> **Status: early.** The terminal interface and `freehand -p` work. The web interface has not been checked in a browser
+> since recent fixes, and MCP has gaps. Read [Known problems](docs/upstream-comparison.md#known-problems) before you
+> rely on them.
 
 <p align="center">
   <img src="docs/assets/harness-overview.png" alt="Freehand harness overview: shell, self-managed transcript.json memory, and live meter" width="840">

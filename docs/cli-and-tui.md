@@ -42,11 +42,11 @@ steering.
 | `sessions export ID [--html\|--md] [-o FILE]` | Export a session. HTML is the default. Without `-o` it goes to standard output. |
 | `sessions rm ID` | Move a session to the trash folder |
 | `trace [ID] [--request N]` | List model calls with model, time and error |
-| `trace --verify` | Verify stored request blobs. Requests are not stored yet, so it always finds 0. |
+| `trace --verify` | Verify stored request blobs. |
 | `skills` | List skills found for this folder |
 | `mcp …` | Manage MCP servers. See [Configuration](configuration.md#mcp). |
 | `acp` | Serve the Agent Client Protocol on standard input and output |
-| `web [--port N] [--no-browser] [--stop]` | Start the local web interface in the foreground. **It is not usable yet.** See [Known problems](upstream-comparison.md#known-problems). |
+| `web [--port N] [--no-browser] [--stop]` | Start the local web interface in the foreground. It has not been checked in a browser since recent fixes. See [Known problems](upstream-comparison.md#known-problems). |
 | `stats [--days N] [--by-model]` | Token use and cost from Freehand, Codex CLI and Claude Code. The default is 7 days. |
 | `doctor` | Show the version, home folder, shell, Git, and proxy and certificate variables |
 | `gc [--days N] [--dry-run]` | Delete old sessions from the trash folder. The default is 30 days. |

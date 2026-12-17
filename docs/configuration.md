@@ -35,8 +35,8 @@ These keys set the defaults for **new** sessions. An existing session keeps its 
 | `max_cost_usd` | Stop when the session costs this much. The run also stops if the model's price is unknown. | no limit |
 | `gateway` | Route models through one gateway. See [Gateway](#gateway). | none |
 
-> **If you set `api_base`, always set `api_key_env` too.** Otherwise Freehand sends your `OPENAI_API_KEY` to that
-> address.
+> If you set `api_base` without `api_key_env`, Freehand sends no key to that address. `OPENAI_API_KEY` goes only to
+> OpenAI's own address.
 
 These keys apply to the program itself:
 
@@ -191,9 +191,8 @@ freehand mcp remove files
 - `freehand mcp daemon NAME` keeps a stdio server running in that window. Other `mcp` commands then use it.
   `--persistent` is accepted but does nothing.
 
-> **The model is not told about servers you add this way.** Its context lists only servers named in
-> `%FREEHAND_HOME%\mcp.json` or a trusted `.freehand\mcp.json`, and `freehand mcp` cannot call those. Until this is
-> fixed, describe the `freehand mcp tools` and `freehand mcp call` commands in your `AGENTS.md`.
+> The model's context lists the servers you add this way. Servers named only in `%FREEHAND_HOME%\mcp.json` or a
+> trusted `.freehand\mcp.json` are listed too, but `freehand mcp` cannot call them yet.
 
 ## ACP
 

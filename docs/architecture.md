@@ -96,5 +96,5 @@ It sends a ping every 25 seconds. After a transport failure, the session uses HT
   log\trace\requests.jsonl   one row per model call
 ```
 
-The trace stores each call's turn, model, duration, response and error. It does **not** store the request. The code can
-verify request blobs, but nothing writes them yet, so `freehand trace --verify` reports `Verified 0 request blob(s)`.
+The trace stores each call's request, turn, model, duration, response and error. Requests are stored as blobs in
+`log\trace\blobs.jsonl`, each distinct item once, and `freehand trace --verify` checks them.

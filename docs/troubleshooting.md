@@ -34,8 +34,8 @@ A wrong path or an invalid file gives no warning. `freehand doctor` shows the pa
 $env:FREEHAND_BASH = "D:\tools\Git\bin\bash.exe"
 ```
 
-**A background server stops as soon as the command ends.** Freehand ends every process that a command started, so
-`nohup CMD &` does not survive. Start long-running servers in your own terminal.
+**A background server stops when the command times out or is stopped.** A server started with `nohup CMD &` keeps
+running after a command that ends normally. A timeout or `Esc` ends everything the command started.
 
 ## Terminal
 
@@ -61,7 +61,7 @@ Windows Terminal gives the best result.
 - **"Nothing to undo".** Undo works only for turns run in the terminal or web interface. It is off when you work directly
   in your user folder.
 - **A file was not restored.** Files over 1 MB, files ignored by Git, and folders such as `node_modules`, `target`,
-  `dist`, `build` and `.venv` are never recorded. A large file also excludes every other file with the same name.
+  `dist`, `build` and `.venv` are never recorded.
 - **A conflict appears.** You changed the same lines after the turn. Cancel to keep your edits, or force the restore to
   lose them.
 
@@ -80,8 +80,6 @@ each call's error.
 
 ## MCP
 
-- **The model does not use a server you added.** It is not told about it. See
-  [Configuration](configuration.md#mcp).
 - **An `npx` server does not start.** Use `cmd /c npx …`.
 
 ## Reporting a problem

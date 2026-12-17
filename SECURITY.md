@@ -8,10 +8,8 @@
 - **Keys are stored in plain text** in `%FREEHAND_HOME%\auth.json`. Freehand does not change the file's permissions.
 - **Session files can contain secrets.** Transcripts, command output and traces are saved under
   `%FREEHAND_HOME%\sessions`.
-- **A custom address can receive your OpenAI key.** If you set `api_base` without `api_key_env`, Freehand sends
-  `OPENAI_API_KEY` there. Always set both.
-- **`pre_bash` hooks are not a security control.** If the hook times out or cannot start, the command still runs. Hooks
-  also stop after `/new`, `/fork` and `/resume`.
+- **`pre_bash` hooks are not a security control.** A hook that fails, hangs or cannot start refuses the command. A
+  hook sees only the command's text, and that text can run a script that does anything.
 
 Use a virtual machine or a separate Windows account for code you do not trust.
 

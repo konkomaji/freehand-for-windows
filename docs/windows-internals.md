@@ -20,9 +20,9 @@ Git installed elsewhere is found only if its `bash.exe` is on `PATH`.
 Each command starts with `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` and is assigned to a Job Object with
 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. A timeout or `Esc` terminates the job and everything in it.
 
-- **Background jobs do not survive.** The job closes when the command returns, so `nohup CMD &` is killed too.
-- **Assignment is best effort.** The process starts before it joins the job, and a failed assignment is ignored. A
-  grandchild that starts first can escape. If assignment fails, a timeout waits for the command to end by itself.
+- **Background jobs survive a normal exit.** When a command returns by itself, Freehand lifts the kill-on-close limit,
+  so `nohup CMD &` keeps running. A timeout or `Esc` still ends the whole job.
+- **Nothing starts outside the job.** The process starts suspended and resumes only after it has joined the job.
 
 ## File locks and atomic writes
 
