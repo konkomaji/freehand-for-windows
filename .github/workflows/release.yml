@@ -69,7 +69,7 @@ jobs:
 
       - name: Sign release binary with Microsoft Azure Trusted Signing (if configured)
         if: steps.sign_cfg.outputs.mode == 'azure'
-        uses: azure/trusted-signing-action@v0
+        uses: azure/trusted-signing-action@v2
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -96,7 +96,7 @@ jobs:
           "$hash  freehand-${{ github.ref_name }}-x86_64-pc-windows-msvc.zip" | Out-File -Encoding ascii "$zip.sha256"
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, 'beta') }}
